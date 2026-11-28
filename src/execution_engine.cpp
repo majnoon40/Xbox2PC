@@ -14,6 +14,7 @@
 #include "xbox2pc/pe_parser.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace xbox2pc::rt::exec {
@@ -704,6 +705,14 @@ Result<MarshalResult> marshal_and_dispatch(CpuState& io_cpu,
     }
 
     // Decode explicitly planned, bounded guest pointer arrays through GuestMemory.
+    // ADR-0009 follow-up (P1 review): guest buffers are shared with an
+    // untrusted child, so an argument array is fetched with ONE validated
+    // copy into parent-private memory, and the elements are consumed only
+    // from that copy — never re-read from the shared pages after
+    // validation (no check-then-use on shared memory). The element-by-
+    // element read loop this replaces could observe a torn snapshot that
+    // never existed: each element crossed the shared page boundary
+    // separately while the child was free to mutate between the fetches.
     for (const auto& array : plan.pointer_array_args) {
         if (array.pointer_arg >= args.value().size() ||
             array.count_arg >= ctx.arg_count || array.element_size != sizeof(std::uint64_t) ||
@@ -718,15 +727,15 @@ Result<MarshalResult> marshal_and_dispatch(CpuState& io_cpu,
         const auto bytes = count * array.element_size;
         const auto valid = mem.validate(ptr, bytes, false, false);
         if (!valid.ok()) return Ret(RuntimeErrc::NotFound, "guest pointer array is not readable");
+        // One read of the whole array: the guest bytes are fetched in a
+        // single copy and everything downstream uses this snapshot.
+        std::array<std::uint64_t, 64> snapshot{};
+        if (!mem.read(ptr, snapshot.data(), bytes).ok())
+            return Ret(RuntimeErrc::NotFound, "guest pointer array copy failed");
         auto& values = ctx.pointer_arrays[array.pointer_arg];
         values.reserve(static_cast<std::size_t>(count));
-        for (std::uint64_t i = 0; i < count; ++i) {
-            if (i > (UINT64_MAX - ptr) / array.element_size)
-                return Ret(RuntimeErrc::InvalidArgument, "guest pointer-array address overflow");
-            auto value = mem.read_u64(ptr + i * array.element_size);
-            if (!value.ok()) return Ret(RuntimeErrc::NotFound, "guest pointer-array element is unreadable");
-            values.push_back(value.value());
-        }
+        for (std::uint64_t i = 0; i < count; ++i)
+            values.push_back(snapshot[static_cast<std::size_t>(i)]);
     }
 
     // 3. Dispatch through M7.

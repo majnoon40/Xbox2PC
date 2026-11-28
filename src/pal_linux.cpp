@@ -599,6 +599,18 @@ public:
     // child shares every post-fork write and can re-map the same object
     // at guest VAs. exec is meaningless for a shared reservation (the
     // child's identity mapping applies protections itself).
+    //
+    // ADR-0009 follow-up (P1 review): the memfd is SEALED with
+    // F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL after the ftruncate to
+    // capacity — the set scripts/memfd_seal_check.c proves compatible with
+    // the decommit hole-punch below (each seal blocks ftruncate in its
+    // direction; neither blocks fallocate(PUNCH_HOLE), and a sealed size
+    // cannot drift). F_SEAL_WRITE is impossible by design here: the
+    // kernel refuses it (EBUSY) while the parent's writable MAP_SHARED
+    // window exists, and it would block the punch. The child closes its
+    // own fd after the identity map (see child_map_guest_identity), so
+    // sealing is the parent-side backstop that the object's size is
+    // immutable from ANY fd.
     Result<void> map(std::uint64_t size, bool commit, bool exec, bool shared) {
         const long page = sysconf(_SC_PAGESIZE);
         const std::uint64_t psize = page > 0 ? static_cast<std::uint64_t>(page) : 4096;
@@ -611,14 +623,26 @@ public:
         int fd = -1;
         int flags;
         if (shared) {
+            // 3u = MFD_CLOEXEC | MFD_ALLOW_SEALING (UAPI linux/memfd.h).
             fd = static_cast<int>(::syscall(SYS_memfd_create,
-                                            "xbox2pc-space", 1u /* MFD_CLOEXEC */));
+                                            "xbox2pc-space", 3u));
             if (fd < 0) {
                 return Result<void>(RuntimeErrc::OutOfResources,
                                     errno_string("memfd_create"));
             }
             if (::ftruncate(fd, static_cast<off_t>(aligned)) != 0) {
                 const std::string e = errno_string("ftruncate(memfd)");
+                ::close(fd);
+                return Result<void>(RuntimeErrc::OutOfResources, e);
+            }
+            // Seal the object at its final size. F_ADD_SEALS = 1033 and
+            // the F_SEAL_* bits live in linux/fcntl.h, which cannot be
+            // included together with glibc's fcntl.h (struct flock
+            // conflicts), so the UAPI values are spelled here.
+            constexpr int kFAddSeals = 1033;
+            constexpr int kSealSizeLocked = 0x01 | 0x02 | 0x04;  // SEAL|SHRINK|GROW
+            if (::fcntl(fd, kFAddSeals, kSealSizeLocked) != 0) {
+                const std::string e = errno_string("fcntl(F_ADD_SEALS)");
                 ::close(fd);
                 return Result<void>(RuntimeErrc::OutOfResources, e);
             }

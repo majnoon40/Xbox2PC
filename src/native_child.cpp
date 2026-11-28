@@ -121,6 +121,15 @@ bool child_map_guest_identity(const GuestIdentityMap& plan) {
                        static_cast<int>(r.prot)) != 0)
             return false;
     }
+    // ADR-0009 follow-up (P1 review): the mapping owns its reference to
+    // the object — the child CLOSES its inherited fd copy here and holds
+    // no descriptor to the guest memory afterwards. The mapping stays
+    // valid (mmap keeps its own reference); the child cannot ftruncate,
+    // fallocate/punch, or seal anything about the guest space because it
+    // cannot name the object — the seccomp design (item 7) denies all
+    // three syscalls for the child on top of this. The parent keeps its
+    // fd: decommit hole-punching is parent-only by construction.
+    ::close(plan.fd);
     return true;
 }
 

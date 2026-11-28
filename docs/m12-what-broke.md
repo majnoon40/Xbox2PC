@@ -418,3 +418,42 @@ to the child directly; the reply-slot payload and its 200-byte wire cap
 are deleted (the wire reply is status, exit code, RAX and aux words).
 The regression test above is unchanged and still proves delivery — now
 through the shared object.
+
+## 17. The ADR-0009 migration made every guest-buffer read a race, and the
+## pointer-array fetch crossed the page element by element (fixed)
+
+**Symptom.** None observable yet — which is the point of writing it down
+before a title finds it. Until ADR-0009 the child saw guest memory through
+a copy-on-write `MAP_PRIVATE` window, so the parent's reads raced nothing;
+after the migration both sides share one memfd `MAP_SHARED`, and the
+child executing guest code is an **untrusted concurrent writer** of every
+buffer the parent validates. One path was also structurally torn: the
+bridge fetched `WaitForMultipleObjects`' guest handle array one element
+at a time (`GuestMemory::read_u64` per slot), so a racing child could
+present a snapshot that never existed as a whole — element 0 fetched
+before a mutation, element 1 after it.
+
+**Cause.** The migration changed the trust model of shared memory without
+changing the marshalling discipline: reads of guest bytes were treated as
+stable when they had become racing. No path re-read the same byte twice
+(the load-bias era's translation work was already deleted), but the
+element-wise array fetch was a torn-snapshot window, and nothing stated
+the rule that out buffers may be written only once at the end.
+
+**Fix.** The rule is now an invariant of the marshalling layer
+(ADR-0009 follow-up section 1): argument structures are fetched with ONE
+validated copy into parent-private memory, validated and used from that
+copy only — never re-read from the shared pages after validation — and
+out buffers are assembled parent-side and written exactly once, at the
+end, by the single bridge write path (a failed call writes none). The
+pointer-array marshalling now performs one `GuestMemory::read` of the
+whole array into a private snapshot. Regression:
+`BridgeTest.HandleArraySurvivesAMutatingSecondThreadDuringCalls` — a
+forked writer flipping the guest handle array between two whole-array
+states (exactly the capability a second guest thread in the untrusted
+child has) while the parent serves two thousand bridge calls; every call
+must stay inside the outcome set the known handle values allow. Honest
+limit, stated in the ADR: a torn snapshot is still possible — the child
+can always present bytes that never existed atomically — the guarantee
+is one-fetch-per-call, not atomicity; a real second-guest-thread test
+comes with the ADR-0002 host-thread-per-guest-thread model.
