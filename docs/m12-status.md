@@ -228,5 +228,5 @@ Pushed, in pull request #18:
 | `08add6d` | M12.P1: the review follow-ups on the pages that report them |
 | (this commit) | M12.P1: ADR-0002/0003 from the extended ipc_bench numbers (tag `m12-p1-adr-bench`) |
 
-Twenty-six commits (including this one); the plan asks for under forty
+Twenty-seven commits through the `m12-p1-adr-bench` tag (`ee6bdc5`); the plan asks for under forty
 per pull request.
