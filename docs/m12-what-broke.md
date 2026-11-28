@@ -457,3 +457,35 @@ limit, stated in the ADR: a torn snapshot is still possible — the child
 can always present bytes that never existed atomically — the guarantee
 is one-fetch-per-call, not atomicity; a real second-guest-thread test
 comes with the ADR-0002 host-thread-per-guest-thread model.
+
+## 18. The first multi-producer ring draft shared slots and deadlocked above ~30k calls (fixed by per-thread slots)
+
+**Symptom.** The M12 P1 extension of `scripts/ipc_bench.c` (ADR-0002/0003
+inputs) hung with two or more producers: the parent's serve loop blocked
+on the request doorbell while one producer had finished and the other
+slept on the reply doorbell forever. Reproduced at ~30k+ calls per cell
+(2 producers, park and spin alike, and the frame workload at 4 threads);
+single-producer cells passed.
+
+**Cause.** The draft gave all producers one shared claim cursor over 64
+ring slots with per-slot request/reply ready flags. A reply flag says
+"slot s has a reply" — never WHICH claim's reply. A producer that had
+not yet been scheduled to consume its reply could be raced by the next
+claim that landed on the same slot: the newcomer's wait loop saw the
+stale reply flag, consumed the rightful owner's reply (and the checksum
+bytes with it), and moved on, while the owner slept on for a token that
+had already been spent. The dump at the hang told the whole story:
+claims ≈ served, every flag zero, one producer finished, the other
+pinned at a claim far below the cursor. Per-claim sequence words close
+the flag steal but not the data overwrite — the slot's next generation
+still overwrites the reply bytes before a slow owner wakes.
+
+**Fix.** Per-thread slots (ADR-0002's model, and the shape P1 item 4
+proposes for the runtime): each producer thread owns exactly one slot
+and one reply doorbell, and a thread issues its next request only after
+consuming its previous reply — so a slot has at most one request in
+flight and is never shared between producers. The request doorbell
+keeps one reader (the serve loop), so no token can be stolen at all.
+The extended benchmark then ran 16/32 oversubscribed producers and the
+frame workload to completion with end-to-end checksum verification; the
+numbers in ADR-0002/0003 come from the fixed protocol only.

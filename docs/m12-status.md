@@ -44,6 +44,18 @@ sanitizer legs keep using relocated images (entry 13 is a shadow limit,
 not a loader limit). The seccomp design page (item 7 seed) records that
 `memfd_create`, `ftruncate` and `fallocate` are denied for the child.
 
+Item 2 followed: `scripts/ipc_bench.c` gained the producer axis
+(1/2/4/8/16/32 producers, park-only versus spin-then-park reported
+separately) and the frame-shaped workload (30,000 small calls per frame
+from 4/8 threads, ring versus in-process on identical call patterns,
+~2,300× apart), and the machine's core count is printed with every
+table. ADR-0002 (one host thread per guest thread, own stack, TEB and
+ring slot) and ADR-0003 (two-tier routing; spin-then-park kept, chosen
+from the numbers) are written from those measurements — decisions
+only, no runtime code in this slice. The first multi-producer ring
+draft shared slots and deadlocked above ~30k calls; entry 18 records
+it and the per-thread-slot fix that ADR-0002/0003 rest on.
+
 ## Status per pillar
 
 | Pillar | State | Notes |
@@ -64,8 +76,9 @@ not a loader limit). The seccomp design page (item 7 seed) records that
 | README honesty table | done | the M12 table in README.md |
 | P1.1 guest memory: ADR-0009, memfd MAP_SHARED, child VA identity | done | prototype measured under plain/ASan/TSan; the three bias-era workaround layers deleted with tests kept |
 | P1.1 review follow-ups: copied argument buffers, sealed memfd, child fd close, preferred-base CI leg | done | entry 17 fixed (one validated copy, torn-snapshot window deleted); `scripts/memfd_seal_check.c` proves the seal set; `BridgeTest.HandleArraySurvivesAMutatingSecondThreadDuringCalls`, `GuestSpaceMemfdIsSealedAndDecommitStillPunches`, `IdentityMapChildClosesItsMemfdCopy`; the non-ASan `preferred-base` CI job runs a no-reloc image at 0x140000000 |
-| P1 worker, ring slots, shim tier, async waits, MSVC exceptions, loader, seccomp | not started | next: ADR-0002/0003 with the ipc_bench numbers |
-| ADR-0002 … ADR-0007 | not started | |
+| P1.2 ADR-0002/0003 + ipc_bench producer axis and frame workload | done (decisions, no runtime code) | 6-producer × 2-strategy table with park and spin separate; frame workload: ring ~199 ms per 30k-call frame versus in-process ~86 µs (~2,300×); spin-then-park kept (ADR-0003); entry 18 (shared-slot deadlock) fixed in the bench by per-thread slots |
+| P1 worker, ring slots, shim tier, async waits, MSVC exceptions, loader, seccomp | not started | next: item 3 (persistent worker, heartbeat) on the ADR-0002/0003 shape |
+| ADR-0002 … ADR-0007 | ADR-0002 and ADR-0003 accepted (design, measured); 0004–0007 not started | |
 | P2 descriptor factory, waves 1–5 | not started | |
 | P3 graphics providers | not started | no window, no triangle, no GPU run |
 | P4 shader translation | not started | |
@@ -93,6 +106,7 @@ Workflow runs exist for every push head of the branch. Read back:
 | `005f579` (ADR-0009 + prototype; no runtime code) | 24 | all green |
 | `ccda389` (the ADR-0009 migration) | 24 (push) + 24 (pull-request) | all green; the `m11-pe-fixtures` job printed `returned exit 42 \| 13 API calls` through the identity mapping |
 | `741626e` (the item-1 pages; tag `m12-p1-memory`) | 24 | all green |
+| `aa164b6`/`9b13807` → `08add6d` (the review follow-ups; pushed together, so the workflow ran on the head `08add6d` only) | 26 (push) + 26 (pull-request) | all green with the new `preferred-base` job (13 jobs per run); it printed `loaded AT its preferred base 0x140000000: no relocation applied, 13 API calls, exit 42` |
 
 ## Verified locally
 
@@ -209,7 +223,10 @@ Pushed, in pull request #18:
 | `005f579` | M12.P1: guest-memory ADR-0009 and the memfd identity prototype |
 | `ccda389` | M12.P1: guest memory on one memfd, identity-mapped in the child (ADR-0009) |
 | `741626e` | M12.P1: the P1 item-1 state on the pages that report it (tag `m12-p1-memory`) |
-| (this commit) | M12.P1: the review follow-ups on the pages that report them |
+| `aa164b6` | M12.P1: copied argument buffers, a sealed memfd, and a closed child fd |
+| `9b13807` | M12.P1: the preferred-base load path stays tested (one non-ASan CI job) |
+| `08add6d` | M12.P1: the review follow-ups on the pages that report them |
+| (this commit) | M12.P1: ADR-0002/0003 from the extended ipc_bench numbers (tag `m12-p1-adr-bench`) |
 
-Twenty-five commits (including these); the plan asks for under forty
+Twenty-six commits (including this one); the plan asks for under forty
 per pull request.
