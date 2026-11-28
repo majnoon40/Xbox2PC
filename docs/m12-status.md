@@ -107,6 +107,8 @@ Workflow runs exist for every push head of the branch. Read back:
 | `ccda389` (the ADR-0009 migration) | 24 (push) + 24 (pull-request) | all green; the `m11-pe-fixtures` job printed `returned exit 42 \| 13 API calls` through the identity mapping |
 | `741626e` (the item-1 pages; tag `m12-p1-memory`) | 24 | all green |
 | `aa164b6`/`9b13807` → `08add6d` (the review follow-ups; pushed together, so the workflow ran on the head `08add6d` only) | 26 (push) + 26 (pull-request) | all green with the new `preferred-base` job (13 jobs per run); it printed `loaded AT its preferred base 0x140000000: no relocation applied, 13 API calls, exit 42` |
+| `ee6bdc5` (ADR-0002/0003; tag `m12-p1-adr-bench`) | 26 (push) + 26 (pull-request) | all green; workflow runs 565/566 read back from the Actions pages, completed success (13 jobs per run, no `continue-on-error` in the workflow) |
+| `099495b` (the commit-count fix on this page; docs only) | 26 (push) + 26 (pull-request) | all green; workflow runs 567/568 read back from the Actions pages, completed success (13 jobs per run) |
 
 ## Verified locally
 
@@ -226,7 +228,9 @@ Pushed, in pull request #18:
 | `aa164b6` | M12.P1: copied argument buffers, a sealed memfd, and a closed child fd |
 | `9b13807` | M12.P1: the preferred-base load path stays tested (one non-ASan CI job) |
 | `08add6d` | M12.P1: the review follow-ups on the pages that report them |
-| (this commit) | M12.P1: ADR-0002/0003 from the extended ipc_bench numbers (tag `m12-p1-adr-bench`) |
+| `ee6bdc5` | M12.P1: ADR-0002/0003 from the extended ipc_bench numbers (tag `m12-p1-adr-bench`) |
+| `099495b` | M12.P1: correct the commit count on this page |
+| (this commit) | M12.P1: the status page records the item-2 CI read-back |
 
-Twenty-seven commits through the `m12-p1-adr-bench` tag (`ee6bdc5`); the plan asks for under forty
-per pull request.
+Twenty-seven commits through the `m12-p1-adr-bench` tag (`ee6bdc5`), twenty-nine on the branch
+with this page fix; the plan asks for under forty per pull request.
