@@ -184,3 +184,104 @@ COW fault + copy on every parent-touched page the child first writes.
 - Machine: 2 vCPU sandbox, Linux 5.10.134, 2026-11-28.
 - Full outputs are in the commit message of the slice that lands this ADR
   and re-runnable from `scripts/memfd_bench.c` at any time.
+
+## Follow-ups from the P1 review (the child is an untrusted peer of the
+## shared object)
+
+The migration made every guest buffer **shared with an untrusted child**,
+which changes two contracts that the original decision left implicit.
+Both are decisions now, with tests:
+
+### 1. Guest argument buffers are copied once, validated as the copy,
+### and out buffers are written exactly once at the end
+
+The bridge treats every guest buffer as racing memory. The rule, now
+stated as an invariant of the marshalling layer:
+
+- **In-buffers (argument structures, handle arrays): one validated copy
+  into parent-private memory; validate the copy; use the copy.** No
+  shared page is read twice with an assumption of stability between the
+  reads. The pointer-array path (`WaitForMultipleObjects`' handle array)
+  fetched elements one by one before this follow-up; that could observe
+  a torn snapshot assembled across the page between fetches, and the fix
+  is one `GuestMemory::read` of the whole array (what-broke entry 17).
+- **Out-buffers: assembled parent-side, written once, at the end.** The
+  M9 out-bytes model already had this shape (the implementation fills
+  `out_bytes`, the bridge performs the single write after dispatch);
+  it is now the stated invariant rather than an accident. A failed call
+  writes no out bytes at all.
+- **A torn snapshot is still possible and is documented, not hidden.** A
+  single `memcpy` of a racing buffer can still straddle a concurrent
+  mutation — the untrusted child can always present bytes that never
+  existed atomically. The parent's contract is that whatever bytes it
+  fetched once are the only bytes it reasons about; per-call atomicity
+  of guest buffers would need guest cooperation (per-call sequence
+  words on the wire) and belongs to the worker protocol (ADR-0002/0003),
+  not to the marshalling layer.
+
+Test: `BridgeTest.HandleArraySurvivesAMutatingSecondThreadDuringCalls`
+serves the wait through the bridge while a forked writer — exactly what
+a second guest thread inside the untrusted child can do — flips the
+guest handle array between two whole-array states; every served call
+must stay inside the outcome set those states allow (WAIT_OBJECT_0 +
+index, or WAIT_TIMEOUT), never a failure or a value that escaped the
+fetch. A true second GUEST thread becomes possible with ADR-0002's
+host-thread-per-guest-thread model; the forked writer has the same
+capability (write access to the shared guest pages) and is the honest
+stand-in until then.
+
+### 2. The child closes its memfd copy; the memfd is sealed with the
+### decommit-compatible set
+
+- `child_map_guest_identity` now **closes the child's inherited fd copy**
+  after the identity mapping exists (`mmap` keeps its own reference to
+  the object). The child holds no descriptor to the guest memory
+  afterwards: it cannot `ftruncate`, `fallocate`/punch, or re-seal the
+  object — and the seccomp design (item 7,
+  `docs/seccomp-sandbox.md`) denies all three syscalls for the child on
+  top of this, so the door fails closed twice.
+- The memfd is sealed **`F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW`**
+  (0x7) at creation, after the `ftruncate` to capacity. The set was
+  chosen empirically — `scripts/memfd_seal_check.c` (committed,
+  re-runnable) on this kernel family (Linux 5.10):
+  - `F_SEAL_SHRINK`: blocks `ftruncate` smaller; the decommit
+    hole-punch still works and the punched page reads zeros again.
+  - `F_SEAL_GROW`: blocks `ftruncate` bigger; the punch still works.
+  - `F_SEAL_WRITE`: **cannot be applied at all** while the parent's
+    writable `MAP_SHARED` window exists (the kernel answers EBUSY) —
+    and it would block the punch. Out by design.
+  - The combined 0x7 row is the exact set shipped: punch works, size
+    locked in both directions, writable shared window unchanged.
+- The parent keeps its fd: decommit hole-punching is parent-only by
+  construction. Tests:
+  `BridgeTest.GuestSpaceMemfdIsSealedAndDecommitStillPunches` (the seal
+  set, plus decommit → re-commit reads zeros on the sealed object) and
+  `BridgeTest.IdentityMapChildClosesItsMemfdCopy` (the production child
+  path closes its copy; the parent's fd survives).
+
+### 3. The preferred-base load path stays tested in one non-ASan CI job
+
+Entry 13's ceiling is a **sanitizer-leg** ceiling: ASan's shadow owns
+everything above 2 GiB, so no ASan-green guest space can contain the
+default PE base `0x140000000` — but plain builds map it fine
+(measurement 1). The follow-up keeps the path exercised instead of
+leaving it a documented dead end:
+
+- `xbox2pc run --space-base <va>` places the 64 MiB guest space at an
+  explicit guest VA (default unchanged: the per-process formula; pid 1
+  → `0x20000000`). The report records `space_base`,
+  `image_preferred_base`, `image_actual_base` and `image_relocated`.
+- The **`preferred-base` CI job (non-ASan, no sanitizers)** builds the
+  M11 freestanding sample **without relocations** (`/fixed`, no
+  `/dynamicbase`) and runs it with the space at `0x140000000`: the
+  loader must use the preferred base with no relocation applied, 13
+  imports resolved, exit 42.
+- The sanitizer legs keep using relocated images — the probe-guarded
+  `M12NativeRun.PreferredBaseSpaceLoadsTheNoRelocImageAtItsPreferredBase`
+  runs the same end-to-end path wherever the build can host the base
+  (plain, TSan) and skips with a stated reason under ASan.
+- Entry 13 itself stays OPEN for ASan builds; the limit is now tested
+  at both ends — the no-reloc image under the default space fails with
+  the typed "preferred image base unavailable and the image has no
+  relocations" error (the control leg of the test), and the relocated
+  path keeps running everywhere.

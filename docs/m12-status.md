@@ -27,6 +27,23 @@ chain adapt/restore (entry 15), the out-buffer reply payload with its
 `call [iat]` limit of entry 8 stays open, deliberately left for the P1
 benchmark and ADR-0002/0003.
 
+The review of that checkpoint added four ADR-0009 follow-ups, all done
+and tested on this branch: guest argument buffers are treated as racing
+memory (one validated copy into parent-private memory, used only from the
+copy; out buffers written once at the end — the element-wise
+handle-array fetch that could observe a torn snapshot is gone, entry
+17); the child CLOSES its inherited memfd copy after the identity map;
+the memfd is sealed `F_SEAL_SEAL|SHRINK|GROW` — the set
+`scripts/memfd_seal_check.c` proves compatible with decommit
+hole-punching on this kernel family (`F_SEAL_WRITE` cannot even be
+applied beside the parent's writable shared window, EBUSY); and the
+preferred-base load path stays exercised in one non-ASan CI job
+(`xbox2pc run --space-base 0x140000000` with a no-relocation build of
+the M11 sample: 13 imports, exit 42, no relocation applied) while the
+sanitizer legs keep using relocated images (entry 13 is a shadow limit,
+not a loader limit). The seccomp design page (item 7 seed) records that
+`memfd_create`, `ftruncate` and `fallocate` are denied for the child.
+
 ## Status per pillar
 
 | Pillar | State | Notes |
@@ -46,6 +63,7 @@ benchmark and ADR-0002/0003.
 | Byte-identical determinism test | done for run reports | 100 native trap runs identical; rung goldens are deterministic traces |
 | README honesty table | done | the M12 table in README.md |
 | P1.1 guest memory: ADR-0009, memfd MAP_SHARED, child VA identity | done | prototype measured under plain/ASan/TSan; the three bias-era workaround layers deleted with tests kept |
+| P1.1 review follow-ups: copied argument buffers, sealed memfd, child fd close, preferred-base CI leg | done | entry 17 fixed (one validated copy, torn-snapshot window deleted); `scripts/memfd_seal_check.c` proves the seal set; `BridgeTest.HandleArraySurvivesAMutatingSecondThreadDuringCalls`, `GuestSpaceMemfdIsSealedAndDecommitStillPunches`, `IdentityMapChildClosesItsMemfdCopy`; the non-ASan `preferred-base` CI job runs a no-reloc image at 0x140000000 |
 | P1 worker, ring slots, shim tier, async waits, MSVC exceptions, loader, seccomp | not started | next: ADR-0002/0003 with the ipc_bench numbers |
 | ADR-0002 … ADR-0007 | not started | |
 | P2 descriptor factory, waves 1–5 | not started | |
@@ -74,6 +92,7 @@ Workflow runs exist for every push head of the branch. Read back:
 | `8cf14b3` (m12-p0 tag point) | 24 | all green |
 | `005f579` (ADR-0009 + prototype; no runtime code) | 24 | all green |
 | `ccda389` (the ADR-0009 migration) | 24 (push) + 24 (pull-request) | all green; the `m11-pe-fixtures` job printed `returned exit 42 \| 13 API calls` through the identity mapping |
+| `741626e` (the item-1 pages; tag `m12-p1-memory`) | 24 | all green |
 
 ## Verified locally
 
@@ -109,6 +128,18 @@ byte-identical. The identity mapping is exercised by every native test
 under all four sanitizer legs (the run-path guest range is proven
 mappable under plain, ASan and TSan by `scripts/memfd_bench.c`).
 
+After the review follow-ups (copied argument buffers, sealed memfd,
+child fd close, --space-base) the same matrix was run again on the final
+tree: six gcc configurations and clang 18.1.8 (pointed at the host —
+system sysroot, GNU linker, GCC builtin headers), 33 of 33 tests,
+0 warnings, 0 sanitizer reports each. The preferred-base path runs
+end to end through the gcc-built binary (no-reloc fixture at
+0x140000000: returned, exit 42, 13 API calls, no relocation applied);
+the M11 freestanding sample still returns 42 through both toolchains.
+`scripts/memfd_seal_check.c` was run on the machine and its output is
+recorded in ADR-0009 (seals SHRINK|GROW|SEAL keep the decommit punch
+green; F_SEAL_WRITE is EBUSY beside the writable window).
+
 ## Not verified
 
 - **No real-GPU result of any kind.**
@@ -120,11 +151,18 @@ mappable under plain, ASan and TSan by `scripts/memfd_bench.c`).
   window, not the child's identity mapping — the same semantics the
   inherited window had before the migration. Protection servicing in
   the child belongs to the worker model (ADR-0002/0003).
-- **A reloc-less image at the default PE base still cannot load**
-  (entry 13, revisited under ADR-0009): ASan occupies everything above
-  2 GiB, so no sanitizer-green guest space can contain
-  `0x140000000`; the measured identity ceiling from the run-path base
-  is `0x7FFF7000` (~1.46 GiB). The rung fixtures' `rung_reloc.c` stands.
+- **A no-reloc image at the default PE base still cannot load under
+  ASan** (entry 13, now measured at both ends): the shadow owns
+  everything above 2 GiB, so the sanitizer legs keep using relocated
+  images; the loader path itself stays green through the non-ASan
+  `preferred-base` job and the probe-guarded unit test (which runs
+  wherever the build can host 0x140000000 and skips with a stated
+  reason under ASan).
+- **A torn guest-buffer snapshot is still possible by design** (ADR-0009
+  follow-up 1): the marshalling guarantee is one-fetch-per-call into
+  parent-private memory, not atomicity — an untrusted child can always
+  present bytes that never existed atomically. A true second-GUEST-thread
+  test comes with the ADR-0002 host-thread model.
 
 ## What remains before the P0 stop point, in order
 
@@ -170,7 +208,8 @@ Pushed, in pull request #18:
 | `8cf14b3` | M12.P0: the CI table records how the last two commits were actually verified (tag `m12-p0`) |
 | `005f579` | M12.P1: guest-memory ADR-0009 and the memfd identity prototype |
 | `ccda389` | M12.P1: guest memory on one memfd, identity-mapped in the child (ADR-0009) |
-| (this commit) | M12.P1: the P1 item-1 state on the pages that report it (tag `m12-p1-memory`) |
+| `741626e` | M12.P1: the P1 item-1 state on the pages that report it (tag `m12-p1-memory`) |
+| (this commit) | M12.P1: the review follow-ups on the pages that report them |
 
-Twenty-three commits (including this one); the plan asks for under forty
+Twenty-five commits (including these); the plan asks for under forty
 per pull request.
