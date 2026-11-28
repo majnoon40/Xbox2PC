@@ -337,3 +337,63 @@ jobs:
           name: m12-rung-run-reports
           path: build/rungs/*.run.json
           if-no-files-found: error
+
+  # ADR-0009 follow-up (M12 P1 review): keep ONE non-ASan CI job that loads
+  # an image at its PREFERRED base.  The sanitizer legs cannot host the
+  # default PE base 0x140000000 (an ASan shadow owns everything above
+  # 2 GiB - what-broke entry 13), so they keep relocating their images into
+  # the run-path space; this job links the M11 freestanding sample WITHOUT
+  # relocations (/fixed) and places the 64 MiB guest space at the preferred
+  # base with --space-base, so the load-at-preferred-base path stays
+  # tested end to end: 13 imports resolved, exit 42, no relocation applied.
+  preferred-base:
+    name: Preferred-base load (space at 0x140000000, no relocations)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cross toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld g++ ninja-build
+
+      - name: Build the CLI with the native backend
+        run: |
+          cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DXBOX2PC_NATIVE_EXECUTION=ON
+          cmake --build build-native --target xbox2pc --parallel 2
+
+      - name: Build the no-relocation preferred-base fixture
+        run: M11_PREFERRED_BASE=1 M11_SKIP_CPP=1 scripts/build-m11-samples.sh
+
+      - name: Run it at its preferred base through the native backend
+        run: |
+          set +e
+          build-native/tools/xbox2pc run build/m11-samples/m11_preferred_base.exe \
+            --backend native --space-base 0x140000000 --json build/m11-samples/run-preferred.json
+          echo "xbox2pc run exit status: $?"
+          set -e
+          python3 - <<'PY'
+          import json
+          r = json.load(open("build/m11-samples/run-preferred.json"))
+          assert r["ran"] is True, r
+          assert r["outcome"] == "returned", r
+          assert r["exit_code"] == 42, r
+          assert r["api_calls"] == 13, r
+          assert r["imports"]["resolved"] == 13, r["imports"]
+          assert r["image_relocated"] is False, r
+          assert r["image_preferred_base"] == 0x140000000, r
+          assert r["image_actual_base"] == 0x140000000, r
+          assert r["space_base"] == 0x140000000, r
+          print("m11_preferred_base.exe loaded AT its preferred base 0x140000000:",
+                "no relocation applied,", r["api_calls"], "API calls, exit",
+                r["exit_code"])
+          PY
+
+      - name: Upload the preferred-base run report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m12-preferred-base-run-report
+          path: build/m11-samples/run-preferred.json
+          if-no-files-found: error

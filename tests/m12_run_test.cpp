@@ -424,6 +424,134 @@ TEST(M12NativeRun, HundredConsecutiveRunsProduceByteIdenticalReports) {
     std::filesystem::remove_all(dir);
 }
 
+// ── ADR-0009 follow-up: the preferred-base load path ─────────────────────
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+// entry: mov eax,0; call [rip+disp] -> GetCurrentProcessId; add eax,41; ret.
+// NO relocation blocks: this image can only load at its preferred base
+// (0x140000000, the PE default) — the exact shape of what-broke entry 13's
+// runtime limit. GetCurrentProcessId answers the process id (1 in the run
+// world), so the program returns 42 and proves one full import call through
+// the identity-mapped child.
+std::vector<std::uint8_t> MakeNoRelocPreferredBaseImage() {
+    PeBuildSpec s;   // reloc_blocks stays empty: the image cannot move
+    s.imports = {{"kernel32.dll", {{"GetCurrentProcessId", 0}}}};
+    std::vector<std::uint8_t> probe(15, 0xC3);   // full-layout probe
+    s.text_payloads.push_back({0x1000, probe});
+    const std::uint32_t iat = FirstIatRva(PeBuilder(s).build());
+    // disp = iat VA - RIP after the call; RIP = 0x1000 + 5 (mov) + 6 (call).
+    const std::int64_t disp = static_cast<std::int64_t>(iat) -
+                              static_cast<std::int64_t>(0x1000 + 5 + 6);
+    std::vector<std::uint8_t> code{0xB8, 0x00, 0x00, 0x00, 0x00,   // mov eax,0
+                                    0xFF, 0x15};                    // call [rip+disp32]
+    for (int b = 0; b < 4; ++b)
+        code.push_back(static_cast<std::uint8_t>(disp >> (8 * b)));
+    code.push_back(0x83); code.push_back(0xC0); code.push_back(0x29);  // add eax,41
+    code.push_back(0xC3);                                              // ret
+    s.text_payloads.clear();
+    s.text_payloads.push_back({0x1000, code});
+    return PeBuilder(s).build();
+}
+
+// Can a forked child map [0x140000000, 0x140000000 + 64 MiB) in THIS
+// build? ASan's shadow owns everything above 2 GiB, so the sanitizer legs
+// cannot (ADR-0009 entry 13 revisited); plain and TSan builds can. The
+// probe mirrors what the native run's child does with MAP_FIXED_NOREPLACE.
+bool PreferredBaseIdentityMappableInThisBuild() {
+#if defined(__linux__) && defined(__x86_64__)
+    const pid_t child = ::fork();
+    if (child < 0) return false;
+    if (child == 0) {
+        void* probe = ::mmap(reinterpret_cast<void*>(0x140000000ull), 64ull << 20,
+                             PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS |
+                                 MAP_FIXED_NOREPLACE, -1, 0);
+        ::_exit(probe == MAP_FAILED ? 1 : 0);
+    }
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#else
+    return false;
+#endif
+}
+
+TEST(M12NativeRun, PreferredBaseSpaceLoadsTheNoRelocImageAtItsPreferredBase) {
+    if (!PreferredBaseIdentityMappableInThisBuild()) {
+        GTEST_SKIP()
+            << "0x140000000 is not mappable in a child of this build (an ASan "
+               "shadow owns the range); the sanitizer legs keep using "
+               "relocated images, and the non-ASan preferred-base CI job "
+               "covers this path end to end";
+    }
+    const auto dir = Scratch("native-preferred");
+    const auto exe = WriteBytes(dir, "noreloc.exe", MakeNoRelocPreferredBaseImage());
+
+    // Control: under the DEFAULT space (pid 1 -> base 0x20000000) the
+    // preferred base is out of bounds and the image has no relocations,
+    // so the load must fail with entry 13's typed error — proving it is
+    // --space-base that exercises the preferred-base path here.
+    {
+        const auto json = dir / "control.json";
+        EXPECT_EQ(run_file(exe.string(), json.string(), "native", Policy::Strict), 1);
+        std::ifstream in(json, std::ios::binary);
+        std::string report((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+        EXPECT_TRUE(report.find("\"outcome\": \"load_failed\"") != std::string::npos)
+            << report;
+        EXPECT_TRUE(report.find(
+            "preferred image base unavailable and the image has no relocations") !=
+            std::string::npos) << report;
+    }
+
+    // The preferred-base leg: the space sits at 0x140000000, the image
+    // loads AT its preferred base with no relocation applied, and one
+    // import call round-trips through the identity-mapped child.
+    {
+        const auto json = dir / "preferred.json";
+        EXPECT_EQ(run_file(exe.string(), json.string(), "native", Policy::Strict,
+                           0x140000000ull), 0)
+            << "preferred-base run failed";
+        std::ifstream in(json, std::ios::binary);
+        std::string report((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+        EXPECT_TRUE(report.find("\"ran\": true") != std::string::npos) << report;
+        EXPECT_TRUE(report.find("\"outcome\": \"returned\"") != std::string::npos)
+            << report;
+        EXPECT_TRUE(report.find("\"exit_code\": 42") != std::string::npos) << report;
+        EXPECT_TRUE(report.find("\"api_calls\": 1") != std::string::npos) << report;
+        EXPECT_TRUE(report.find("\"image_relocated\": false") != std::string::npos)
+            << report;
+        EXPECT_TRUE(report.find("\"image_preferred_base\": 5368709120") !=
+                    std::string::npos) << report;   // 0x140000000
+        EXPECT_TRUE(report.find("\"image_actual_base\": 5368709120") !=
+                    std::string::npos) << report;   // 0x140000000
+        EXPECT_TRUE(report.find("\"space_base\": 5368709120") != std::string::npos)
+            << report;
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(M12NativeRun, SpaceBaseUsageErrorsAreRejected) {
+    const auto dir = Scratch("space-base-usage");
+    const auto exe = WriteBytes(dir, "stub.exe", MakeStubCallImage());
+    const auto json = dir / "never.json";
+    // not page-aligned
+    EXPECT_EQ(run_file(exe.string(), json.string(), "native", Policy::Strict,
+                       0x140000001ull), 2);
+    // the 64 MiB space must fit below the 47-bit user VA ceiling
+    EXPECT_EQ(run_file(exe.string(), json.string(), "native", Policy::Strict,
+                       (1ull << 47) - (16ull << 20)), 2);
+    EXPECT_EQ(run_file(exe.string(), json.string(), "native", Policy::Strict,
+                       1ull << 47), 2);
+    EXPECT_FALSE(std::filesystem::exists(json));
+    std::filesystem::remove_all(dir);
+}
+
 #endif  // XBOX2PC_NATIVE_EXECUTION_ENABLED
 
 int main(int argc, char** argv) {

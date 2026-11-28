@@ -10,6 +10,8 @@
 // Structured output on stdout; diagnostics to stderr.
 
 #include <cstdio>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -2815,11 +2817,15 @@ int main(int argc, char** argv) {
         static const char* const kRunUsage =
             "usage: xbox2pc run <file> [--backend deterministic|native]\n"
             "                      [--unimplemented strict|trap|zero] [--json <out>]\n"
+            "                      [--space-base <hex>]\n"
             "  --unimplemented  what an import without an implementation does:\n"
             "                   strict  the image does not load (default)\n"
             "                   trap    a call stops the run with an unimplemented-api fault\n"
             "                           that names the import\n"
             "                   zero    a call returns 0 and the guest continues\n"
+            "  --space-base     guest VA of the 64 MiB process space (hex, e.g. 0x140000000;\n"
+            "                   default 0 = the per-process formula). A no-relocation image\n"
+            "                   loads at its preferred base only inside such a space\n"
             "  exit status: 0 returned, 1 load/prepare/execution failure, 2 usage or input error\n"
             "  with --json, a report object is written on every outcome\n";
         if (argc < 3) {
@@ -2833,6 +2839,7 @@ int main(int argc, char** argv) {
         std::optional<std::string> json_out;
         std::string backend = "deterministic";
         auto unimplemented = xbox2pc::rt::api::UnimplementedPolicy::Strict;
+        std::uint64_t space_base = 0;
         for (int i = 3; i < argc; ++i) {
             if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
                 backend = argv[++i];
@@ -2845,12 +2852,22 @@ int main(int argc, char** argv) {
                 }
             } else if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) {
                 json_out = argv[++i];
+            } else if (std::strcmp(argv[i], "--space-base") == 0 && i + 1 < argc) {
+                errno = 0;
+                char* end = nullptr;
+                space_base = std::strtoull(argv[++i], &end, 0);
+                if (errno != 0 || end == argv[i] || *end != '\0') {
+                    std::fprintf(stderr,
+                                 "error: --space-base '%s' is not a number\n",
+                                 argv[i]);
+                    return 2;
+                }
             } else {
                 std::fprintf(stderr, "error: invalid run arguments\n%s", kRunUsage);
                 return 2;
             }
         }
-        return xbox2pc::cli::run_file(argv[2], json_out, backend, unimplemented);
+        return xbox2pc::cli::run_file(argv[2], json_out, backend, unimplemented, space_base);
     }
     if (argc >= 2 && std::strcmp(argv[1], "interpreter-info") == 0) {
         std::optional<std::string> json_out;

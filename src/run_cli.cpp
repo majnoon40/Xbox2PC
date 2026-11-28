@@ -109,6 +109,15 @@ struct Report {
     std::string first_unimplemented;    // dll!name of the first stub reached
     std::uint64_t regions_after_terminate = 0;
     std::vector<ReportedImport> imports;  // every IAT slot, in image order
+    // M12 P1 (ADR-0009 preferred-base leg): where the guest space sits and
+    // where the image actually landed. space_base_asked is the caller's
+    // --space-base (0 = default formula); the image fields are 0 until
+    // the load stage succeeds.
+    std::uint64_t space_base_asked = 0;
+    std::uint64_t space_base_actual = 0;
+    std::uint64_t image_preferred_base = 0;
+    std::uint64_t image_actual_base = 0;
+    bool image_relocated = false;
     // M12 P0.4 telemetry.
     std::vector<std::string> api_trace;   // last 64 imported-API identities
     std::vector<std::string> stack_words; // XBOX2PC_STACKS: guest stack, bounded
@@ -202,6 +211,11 @@ Json report_json(const Report& r) {
     j.set("unimplemented_calls", r.unimplemented_calls);
     j.set("first_unimplemented", r.first_unimplemented);
     j.set("regions_after_terminate", r.regions_after_terminate);
+    j.set("space_base", r.space_base_actual);
+    j.set("space_base_asked", r.space_base_asked);
+    j.set("image_preferred_base", r.image_preferred_base);
+    j.set("image_actual_base", r.image_actual_base);
+    j.set("image_relocated", r.image_relocated);
     Json trace = Json::array();
     for (const auto& identity : r.api_trace) trace.push_back(Json(identity));
     j.set("api_trace", std::move(trace));
@@ -294,10 +308,12 @@ void collect_imports(Report& report, const LoadDiagnostics& ld) {
 }  // namespace
 
 int run_file(const std::string& file, const std::optional<std::string>& json_out,
-             const std::string& backend, const rt::api::UnimplementedPolicy unimplemented) {
+             const std::string& backend, const rt::api::UnimplementedPolicy unimplemented,
+             std::uint64_t space_base) {
     Report report;
     report.file = file;
     report.unimplemented = rt::api::unimplemented_policy_to_name(unimplemented);
+    report.space_base_asked = space_base;
 
     // A usage error is the caller's mistake, not a property of the program:
     // stderr only, no report file.
@@ -366,14 +382,36 @@ int run_file(const std::string& file, const std::optional<std::string>& json_out
     }
 
     report.stage = "process";
+    // A usage error is the caller's mistake: reject a bad --space-base
+    // BEFORE creating anything. Page alignment, nonzero, and the space
+    // (base + 64 MiB capacity) must fit below the x86-64 47-bit user
+    // address space limit.
+    constexpr std::uint64_t kRunSpaceCapacity = 64ull << 20;
+    constexpr std::uint64_t kUserVaCeiling = 1ull << 47;
+    if (space_base != 0 &&
+        ((space_base & 0xFFFull) != 0 || space_base >= kUserVaCeiling ||
+         space_base > kUserVaCeiling - kRunSpaceCapacity)) {
+        std::fprintf(stderr,
+                     "error: --space-base 0x%llx must be page-aligned and fit "
+                     "a %llu-byte guest space below 0x%llx\n",
+                     static_cast<unsigned long long>(space_base),
+                     static_cast<unsigned long long>(kRunSpaceCapacity),
+                     static_cast<unsigned long long>(kUserVaCeiling));
+        return 2;
+    }
     RunWorld w;
-    auto ph = w.pm.create_process("run-guest.exe", 64ull << 20);
+    auto ph = w.pm.create_process("run-guest.exe", kRunSpaceCapacity, space_base);
     if (!ph.ok()) {
         report.outcome = "error";
         report.error = "process creation failed: " + ph.error_string();
         std::fprintf(stderr, "error: %s\n", report.error.c_str());
         return finish(1);
     }
+    report.space_base_actual = [&] {
+        auto pr = w.core.objects().lookup_handle(ph.value());
+        auto* p = pr.value().get()->as<ManagedProcess>();
+        return p != nullptr ? p->address_space().base() : 0;
+    }();
     // The Win32 process and memory APIs (VirtualAlloc, CreateEvent, ...) act
     // only on a process in the Running state. The M11 run path created the
     // process and loaded the image without initializing or starting it, so
@@ -441,6 +479,14 @@ int run_file(const std::string& file, const std::optional<std::string>& json_out
         auto lr = proc->handle_table().lookup(h.value());
         loaded = lr.value().get()->as<rt::loader::LoadedImageObject>();
     }  // guard released before teardown (pin-drain contract)
+    // ADR-0009 preferred-base leg: the report says where the image landed
+    // and whether it was relocated away from its preferred base — the
+    // preferred-base CI leg asserts image_relocated is false.
+    if (loaded != nullptr) {
+        report.image_preferred_base = loaded->layout().preferred_base;
+        report.image_actual_base = loaded->layout().actual_base;
+        report.image_relocated = loaded->layout().relocated;
+    }
     rt::abi::CallSpec cspec;
     cspec.ret = rt::abi::CallSpec::ReturnKind::Int;
     auto req = ctx.prepare_entry(*loaded, 0, {}, cspec);

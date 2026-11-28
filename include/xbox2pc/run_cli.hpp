@@ -14,6 +14,7 @@
 
 #include <optional>
 #include <string>
+#include <cstdint>
 
 #include "xbox2pc/api_compat.hpp"
 
@@ -25,7 +26,8 @@ namespace xbox2pc::cli {
 // outcome except an unknown backend, which is the caller's mistake:
 //   file, backend, unimplemented, outcome, stage, error, detail, ran,
 //   exit_code, return_value, instructions, api_calls, unimplemented_calls,
-//   first_unimplemented, regions_after_terminate,
+//   first_unimplemented, regions_after_terminate, space_base,
+//   image_preferred_base, image_actual_base, image_relocated,
 //   imports { total, resolved, unimplemented, unresolved, unsupported, invalid },
 //   missing [ { dll, name, ordinal, status, note } ... ]
 // outcome is a backend outcome (returned | completed | interrupted |
@@ -33,8 +35,15 @@ namespace xbox2pc::cli {
 // | error. stage is the last stage reached: read | parse | process | load |
 // prepare | execute | teardown. exit_code is the guest's (RAX & 0xFF) and is
 // 0 when no guest code ran; outcome and stage say which.
+// space_base (0 = the default per-process formula) places the guest space;
+// the layout fields report where the image actually landed and whether it
+// was relocated away from its preferred base (both 0 before the load
+// stage). space_base must be page-aligned and, with capacity, fit below the
+// 47-bit user address space limit; otherwise the run fails at the process
+// stage with a usage error.
 int run_file(const std::string& file, const std::optional<std::string>& json_out,
              const std::string& backend = "deterministic",
-             rt::api::UnimplementedPolicy unimplemented = rt::api::UnimplementedPolicy::Strict);
+             rt::api::UnimplementedPolicy unimplemented = rt::api::UnimplementedPolicy::Strict,
+             std::uint64_t space_base = 0);
 
 }  // namespace xbox2pc::cli

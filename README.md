@@ -48,6 +48,8 @@ and [docs/m12-what-broke.md](docs/m12-what-broke.md).
 | Sanitizers with the native flag OFF and ON | green on GitHub | ASan+UBSan and TSan, both positions |
 | Warning-clean | done | 0 warnings and 33 of 33 tests with gcc 14.2.0 (six configurations) and with clang 18.1.8 locally |
 | Guest memory: ADR-0009 (one memfd, MAP_SHARED, child VA identity) | done | the native child maps the space's memfd at the guest VAs (`MAP_FIXED_NOREPLACE`), so guest VA == child host VA; the load-bias translation, TLS adapt/restore and out-buffer wire payload are deleted; measured under plain, ASan and TSan |
+| Guest buffers under an untrusted child (ADR-0009 follow-ups) | done | guest argument structures are fetched with one validated copy and used only from the copy; out buffers are written once at the end; the child closes its memfd copy after the identity map; the memfd is sealed `F_SEAL_SEAL\|SHRINK\|GROW` (the set `scripts/memfd_seal_check.c` proves compatible with decommit hole-punching); a mutating second-thread test races the bridge |
+| Preferred-base loads at `0x140000000` | done, one non-ASan CI job | `xbox2pc run --space-base 0x140000000` runs the no-relocation M11 sample at its preferred base (13 imports, exit 42, no relocation applied); ASan legs keep using relocated images (entry 13's shadow limit) |
 | Graphics, shaders, worker and threads (P1.2+, P3, P4, P5) | not started | no window, no triangle, no GPU run |
 
 ## Requirements
