@@ -51,7 +51,8 @@ and [docs/m12-what-broke.md](docs/m12-what-broke.md).
 | Guest buffers under an untrusted child (ADR-0009 follow-ups) | done | guest argument structures are fetched with one validated copy and used only from the copy; out buffers are written once at the end; the child closes its memfd copy after the identity map; the memfd is sealed `F_SEAL_SEAL\|SHRINK\|GROW` (the set `scripts/memfd_seal_check.c` proves compatible with decommit hole-punching); a mutating second-thread test races the bridge |
 | Preferred-base loads at `0x140000000` | done, one non-ASan CI job | `xbox2pc run --space-base 0x140000000` runs the no-relocation M11 sample at its preferred base (13 imports, exit 42, no relocation applied); ASan legs keep using relocated images (entry 13's shadow limit) |
 | ADR-0002/0003: worker-model decisions from `ipc_bench` | decided, not implemented | producer axis 1–32 with park and spin reported separately; frame workload: 30k small calls/frame from 4/8 threads — ring ~199 ms/frame vs in-process ~86 µs (~2,300×); the serve loop keeps spin-then-park, chosen from the numbers |
-| Graphics, shaders, worker and threads (P1.3+, P3, P4, P5) | not started | no window, no triangle, no GPU run |
+| The persistent worker (ADR-0010): heartbeat watchdog, PDEATHSIG, one teardown | done | a dedicated runtime thread (raw clone, never a guest thread) beats every 200 ms; the parent declares the worker hung after 4 missed beats and kills + reaps it — measured 801–806 ms, asserted < 1 s; a compute-busy guest is NOT killed (the wall-clock deadline is deleted); the worker dies with its parent; every termination route shares one teardown with fd-parity tests |
+| Graphics, shaders, guest threads (P1.4+, P3, P4, P5) | not started | no window, no triangle, no GPU run |
 
 ## Requirements
 

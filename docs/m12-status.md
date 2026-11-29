@@ -52,9 +52,26 @@ from 4/8 threads, ring versus in-process on identical call patterns,
 table. ADR-0002 (one host thread per guest thread, own stack, TEB and
 ring slot) and ADR-0003 (two-tier routing; spin-then-park kept, chosen
 from the numbers) are written from those measurements — decisions
-only, no runtime code in this slice. The first multi-producer ring
+only, no runtime code in that slice. The first multi-producer ring
 draft shared slots and deadlocked above ~30k calls; entry 18 records
 it and the per-thread-slot fix that ADR-0002/0003 rest on.
+
+Item 3 followed (ADR-0010, tag `m12-p1-worker`): the forked child is a
+managed worker. A DEDICATED runtime thread — never a guest thread,
+created with a raw `clone(CLONE_THREAD)` on a private stack outside
+the guest space — beats the ring page's heartbeat every 200 ms, and
+the parent's serve loop declares the worker hung after four missed
+beats and SIGKILLs + reaps it; the measured budget is 801–806 ms on
+the test machine, asserted under one second in the test. The kill
+policy is runtime liveness, never guest progress: the M11 wall-clock
+deadline (which killed compute-busy guests) is deleted, so a busy
+guest with a healthy runtime runs until it exits or the host
+interrupts it. `PR_SET_PDEATHSIG` makes the worker die with its parent
+(no more orphaned spinner after a Ctrl+C), and every way a run can
+end — return, ExitProcess, fault, trap kill, interruption, watchdog —
+goes through ONE teardown with fd-parity tests on both routes of
+explicit termination (entry 19 records the double-close that teardown
+unification found and fixed).
 
 ## Status per pillar
 
@@ -77,7 +94,8 @@ it and the per-thread-slot fix that ADR-0002/0003 rest on.
 | P1.1 guest memory: ADR-0009, memfd MAP_SHARED, child VA identity | done | prototype measured under plain/ASan/TSan; the three bias-era workaround layers deleted with tests kept |
 | P1.1 review follow-ups: copied argument buffers, sealed memfd, child fd close, preferred-base CI leg | done | entry 17 fixed (one validated copy, torn-snapshot window deleted); `scripts/memfd_seal_check.c` proves the seal set; `BridgeTest.HandleArraySurvivesAMutatingSecondThreadDuringCalls`, `GuestSpaceMemfdIsSealedAndDecommitStillPunches`, `IdentityMapChildClosesItsMemfdCopy`; the non-ASan `preferred-base` CI job runs a no-reloc image at 0x140000000 |
 | P1.2 ADR-0002/0003 + ipc_bench producer axis and frame workload | done (decisions, no runtime code) | 6-producer × 2-strategy table with park and spin separate; frame workload: ring ~199 ms per 30k-call frame versus in-process ~86 µs (~2,300×); spin-then-park kept (ADR-0003); entry 18 (shared-slot deadlock) fixed in the bench by per-thread slots |
-| P1 worker, ring slots, shim tier, async waits, MSVC exceptions, loader, seccomp | not started | next: item 3 (persistent worker, heartbeat) on the ADR-0002/0003 shape |
+| P1.3 persistent worker (ADR-0010): heartbeat, watchdog, PDEATHSIG, one teardown | done | 200 ms beats from a dedicated runtime thread (raw clone, never a guest thread); hung after 4 missed beats, kill + reap measured 801–806 ms and asserted < 1 s; busy guest NOT killed (the wall-clock deadline is deleted); the worker dies with its parent; fd parity across every termination route |
+| P1 items 4–7: per-thread ring slots + async waits, shim tier, unwinding/loader, seccomp | not started | next: item 4 (per-thread ring slots, CreateThread, rung E) on the worker |
 | ADR-0002 … ADR-0007 | ADR-0002 and ADR-0003 accepted (design, measured); 0004–0007 not started | |
 | P2 descriptor factory, waves 1–5 | not started | |
 | P3 graphics providers | not started | no window, no triangle, no GPU run |
@@ -109,6 +127,8 @@ Workflow runs exist for every push head of the branch. Read back:
 | `aa164b6`/`9b13807` → `08add6d` (the review follow-ups; pushed together, so the workflow ran on the head `08add6d` only) | 26 (push) + 26 (pull-request) | all green with the new `preferred-base` job (13 jobs per run); it printed `loaded AT its preferred base 0x140000000: no relocation applied, 13 API calls, exit 42` |
 | `ee6bdc5` (ADR-0002/0003; tag `m12-p1-adr-bench`) | 26 (push) + 26 (pull-request) | all green; workflow runs 565/566 read back from the Actions pages, completed success (13 jobs per run, no `continue-on-error` in the workflow) |
 | `099495b` (the commit-count fix on this page; docs only) | 26 (push) + 26 (pull-request) | all green; workflow runs 567/568 read back from the Actions pages, completed success (13 jobs per run) |
+| `db2df37` (the item-2 CI read-back record; docs only) | 26 (push) + 26 (pull-request) | all green; workflow runs 569/570 read back through the API, completed success |
+| `98e957b` (the managed worker, ADR-0010) | 26 (push) + 26 (pull-request) | all green; workflow runs 571/572 read back through the API, completed success — including the new watchdog/busy/PDEATHSIG/fd-parity tests on every leg that runs native tests |
 
 ## Verified locally
 
@@ -155,6 +175,19 @@ the M11 freestanding sample still returns 42 through both toolchains.
 `scripts/memfd_seal_check.c` was run on the machine and its output is
 recorded in ADR-0009 (seals SHRINK|GROW|SEAL keep the decommit punch
 green; F_SEAL_WRITE is EBUSY beside the writable window).
+
+After item 3 (the managed worker, ADR-0010) the matrix was run again
+on the final tree, on a fresh sandbox whose toolchain is gcc 14.2.0
+only (no clang available this time — the CI clang legs cover it, and
+they are green): six gcc configurations (Release, ASan+UBSan, TSan ×
+native flag OFF/ON), 33 of 33 tests, 0 warnings, 0 sanitizer reports
+each. The watchdog's measured budget on this machine: 801, 801, 804 ms
+(Release) and 806 ms (ASan+UBSan) from `run()` entry to the reaped
+worker, with the four-beat grace asserted on the low end; the
+100-run report determinism test is green in every native build. The
+compiler-built M11 sample was not re-run locally (no mingw on this
+sandbox); its end-to-end assertion runs in CI's `m11-pe-fixtures` job,
+which is green on the pushed head.
 
 ## Not verified
 
@@ -230,7 +263,10 @@ Pushed, in pull request #18:
 | `08add6d` | M12.P1: the review follow-ups on the pages that report them |
 | `ee6bdc5` | M12.P1: ADR-0002/0003 from the extended ipc_bench numbers (tag `m12-p1-adr-bench`) |
 | `099495b` | M12.P1: correct the commit count on this page |
-| (this commit) | M12.P1: the status page records the item-2 CI read-back |
+| `db2df37` | M12.P1: the status page records the item-2 CI read-back |
+| `98e957b` | M12.P1: the child becomes a managed worker (ADR-0010) |
+| (this commit) | M12.P1: the item-3 pages (tag `m12-p1-worker`) |
 
-Twenty-seven commits through the `m12-p1-adr-bench` tag (`ee6bdc5`), twenty-nine on the branch
-with this page fix; the plan asks for under forty per pull request.
+Twenty-seven commits through the `m12-p1-adr-bench` tag (`ee6bdc5`),
+thirty-one on the branch with the worker and this page fix; the plan asks
+for under forty per pull request.
