@@ -43,6 +43,22 @@ COMMON_CLANG_FLAGS=(
     "$OUT_DIR/freestanding.obj" "$OUT_DIR/tls_directory.obj" \
     "$OUT_DIR/kernel32.lib"
 
+# M11_PREFERRED_BASE=1 (ADR-0009 preferred-base leg, M12 P1 review): link
+# the SAME freestanding object WITHOUT relocations at the default PE base
+# (/fixed, no /dynamicbase). This image can only ever load at 0x140000000;
+# the non-ASan preferred-base CI job places the 64 MiB guest space there
+# with `xbox2pc run --space-base 0x140000000` and asserts the loader uses
+# the preferred base with no relocation applied. The sanitizer legs cannot
+# host that base (an ASan shadow owns everything above 2 GiB — entry 13),
+# so they keep using the relocated /dynamicbase build above.
+if [[ "${M11_PREFERRED_BASE:-0}" == "1" ]]; then
+    "$LLD_LINK" /entry:entry /subsystem:console /nodefaultlib /machine:x64 \
+        /fixed /nxcompat /timestamp:0 \
+        "/out:$OUT_DIR/m11_preferred_base.exe" \
+        "$OUT_DIR/freestanding.obj" "$OUT_DIR/tls_directory.obj" \
+        "$OUT_DIR/kernel32.lib"
+fi
+
 if [[ "${M11_SKIP_CPP:-0}" != "1" ]]; then
     command -v "$MINGW_CXX" >/dev/null 2>&1 || {
         echo "error: $MINGW_CXX is required for the C++ exception fixture" >&2
@@ -75,6 +91,9 @@ fi
     (cd "$OUT_DIR" && sha256sum m11_freestanding.exe)
     if [[ -f "$OUT_DIR/m11_cpp_exceptions.exe" ]]; then
         (cd "$OUT_DIR" && sha256sum m11_cpp_exceptions.exe)
+    fi
+    if [[ -f "$OUT_DIR/m11_preferred_base.exe" ]]; then
+        (cd "$OUT_DIR" && sha256sum m11_preferred_base.exe)
     fi
 } > "$OUT_DIR/SHA256SUMS.txt"
 

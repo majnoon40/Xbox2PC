@@ -26,9 +26,15 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <fstream>
 #include <string>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -2247,7 +2253,7 @@ TEST(NativeExecutionTest, RunsPositionIndependentReturnStubInFaultContainedChild
     ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
 
     api::ApiRegistry standalone_registry;
-    NativeExecutionBackend backend(standalone_registry, std::chrono::milliseconds(1000));
+    NativeExecutionBackend backend(standalone_registry);
     ASSERT_TRUE(backend.bind_execution_context(0x71, 0x81, space).ok());
     ExecutionRequest req;
     req.entry_va = region.value();
@@ -2287,7 +2293,7 @@ TEST(NativeExecutionTest, PassesIntegerArgumentsInMicrosoftX64Registers) {
     ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
 
     api::ApiRegistry standalone_registry;
-    NativeExecutionBackend backend(standalone_registry, std::chrono::milliseconds(1000));
+    NativeExecutionBackend backend(standalone_registry);
     ASSERT_TRUE(backend.bind_execution_context(0x74, 0x84, space).ok());
     ExecutionRequest req;
     req.entry_va = region.value();
@@ -2330,7 +2336,7 @@ TEST(NativeExecutionTest, CapturesInvalidInstructionWithoutCrashingParent) {
     std::memcpy(host.value(), code, sizeof(code));
     ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
     api::ApiRegistry standalone_registry;
-    NativeExecutionBackend backend(standalone_registry, std::chrono::milliseconds(1000));
+    NativeExecutionBackend backend(standalone_registry);
     ASSERT_TRUE(backend.bind_execution_context(0x72, 0x82, space).ok());
     ExecutionRequest req;
     req.entry_va = region.value();
@@ -2346,7 +2352,50 @@ TEST(NativeExecutionTest, CapturesInvalidInstructionWithoutCrashingParent) {
 #endif
 }
 
-TEST(NativeExecutionTest, EnforcesChildExecutionDeadline) {
+// ── the persistent worker (ADR-0010): heartbeat, watchdog, teardown ─────
+
+// Count this process's open descriptors (the leak checks below: every
+// way a run ends must leave exactly as many fds open as it found). The
+// directory's own fd is excluded.
+static std::size_t CountOpenFds() {
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr) return static_cast<std::size_t>(-1);
+    std::size_t count = 0;
+    const int dir_fd = ::dirfd(dir);
+    while (const dirent* entry = ::readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        char* end = nullptr;
+        const long fd = std::strtol(entry->d_name, &end, 10);
+        if (end == nullptr || *end != '\0' || fd == dir_fd) continue;
+        ++count;
+    }
+    ::closedir(dir);
+    return count;
+}
+
+// True when the pid is gone or already a zombie (dead but not yet
+// reaped by whoever owns it now) — either way the process is dead,
+// which is all the PDEATHSIG test below needs.
+static bool ProcessIsDeadOrGone(pid_t pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    if (!stat) return true;
+    std::string line;
+    std::getline(stat, line);
+    const auto paren = line.rfind(')');
+    if (paren == std::string::npos) return false;
+    return paren + 2 < line.size() && line[paren + 2] == 'Z';
+}
+
+// ADR-0010: a compute-busy guest is NOT a hang. Until item 3 the old
+// deadline test (EnforcesChildExecutionDeadline) killed a `jmp $` guest
+// at a wall-clock deadline; the M11 timeout machinery is now the
+// heartbeat watchdog, so the same guest runs until the HOST interrupts
+// it — the interruption arrives after 1.2 s, well past the 800 ms at
+// which a wedged runtime would have been killed. The interrupting
+// thread also makes the fork a multithreaded-parent fork, which the
+// child's async-signal-safe post-fork path (raw-clone runtime thread
+// included) must survive by design.
+TEST(NativeExecutionTest, BusyGuestWithAHealthyRuntimeIsNotKilled) {
 #if defined(__SANITIZE_THREAD__)
     GTEST_SKIP() << "forked native execution is not exercised under TSan";
 #endif
@@ -2355,8 +2404,10 @@ TEST(NativeExecutionTest, EnforcesChildExecutionDeadline) {
     GTEST_SKIP() << "forked native execution is not exercised under TSan";
 #endif
 #endif
-#if defined(__linux__) && defined(__x86_64__)
-    AddressSpace space(4ull << 20, 0x53000000, "native-timeout");
+#if !defined(__linux__) || !defined(__x86_64__)
+    GTEST_SKIP() << "native-host slice currently requires x86-64 Linux";
+#else
+    AddressSpace space(4ull << 20, 0x56000000, "native-busy-survives");
     auto region = space.reserve_region_auto(space.page_size(), "native-loop");
     ASSERT_TRUE(region.ok());
     ASSERT_TRUE(space.commit_region(region.value()).ok());
@@ -2366,19 +2417,266 @@ TEST(NativeExecutionTest, EnforcesChildExecutionDeadline) {
     std::memcpy(host.value(), code, sizeof(code));
     ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
     api::ApiRegistry standalone_registry;
-    NativeExecutionBackend backend(standalone_registry, std::chrono::milliseconds(50));
-    ASSERT_TRUE(backend.bind_execution_context(0x73, 0x83, space).ok());
+    NativeExecutionBackend backend(standalone_registry);
+    ASSERT_TRUE(backend.bind_execution_context(0x76, 0x86, space).ok());
     ExecutionRequest req;
     req.entry_va = region.value();
     cpu::CpuState cpu;
     cpu.reset();
     std::atomic<bool> interrupted{false};
+    std::thread interrupter([&interrupted] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        interrupted.store(true, std::memory_order_release);
+    });
+    const auto started = std::chrono::steady_clock::now();
     const auto result = backend.run(req, cpu, interrupted);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    interrupter.join();
+    // Interrupted by the host — NOT the watchdog's BudgetExceeded — and
+    // not before the interruption delay: the guest was still alive at
+    // 1.2 s, past the 800 ms grace a wedged runtime gets.
+    EXPECT_EQ(result.outcome, Outcome::Interrupted);
+    EXPECT_GE(elapsed, std::chrono::milliseconds(1150))
+        << "the run ended at " << elapsed.count()
+        << " ms — something other than the host interruption ended it";
+#endif
+}
+
+// ADR-0010: a WEDGED runtime thread is killed. XBOX2PC_TEST_WEDGE_RUNTIME
+// parks the runtime thread right after its first beat, so from the
+// parent's point of view the worker stops beating while the guest stays
+// compute-busy. The watchdog must declare it hung after four missed
+// beats, SIGKILL it and reap it — the whole budget asserted under one
+// second, the measured value recorded. The lower bound pins the
+// four-beat grace: nothing else may end the run early.
+TEST(NativeExecutionTest, WatchdogKillsAWedgedRuntimeThreadWithinBudget) {
+#if defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "forked native execution is not exercised under TSan";
+#endif
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    GTEST_SKIP() << "forked native execution is not exercised under TSan";
+#endif
+#endif
+#if !defined(__linux__) || !defined(__x86_64__)
+    GTEST_SKIP() << "native-host slice currently requires x86-64 Linux";
+#else
+    AddressSpace space(4ull << 20, 0x57000000, "native-watchdog-budget");
+    auto region = space.reserve_region_auto(space.page_size(), "native-loop");
+    ASSERT_TRUE(region.ok());
+    ASSERT_TRUE(space.commit_region(region.value()).ok());
+    auto host = space.translate(region.value());
+    ASSERT_TRUE(host.ok());
+    const std::uint8_t code[] = {0xEB, 0xFE}; // jmp $
+    std::memcpy(host.value(), code, sizeof(code));
+    ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
+    api::ApiRegistry standalone_registry;
+    NativeExecutionBackend backend(standalone_registry);
+    ASSERT_TRUE(backend.bind_execution_context(0x77, 0x87, space).ok());
+    ExecutionRequest req;
+    req.entry_va = region.value();
+    cpu::CpuState cpu;
+    cpu.reset();
+    std::atomic<bool> interrupted{false};
+    ASSERT_EQ(::setenv("XBOX2PC_TEST_WEDGE_RUNTIME", "1", 1), 0);
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = backend.run(req, cpu, interrupted);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    (void)::unsetenv("XBOX2PC_TEST_WEDGE_RUNTIME");
+    RecordProperty("watchdog_ms", std::to_string(elapsed.count()));
     EXPECT_EQ(result.outcome, Outcome::Faulted);
     ASSERT_TRUE(result.exception.has_value());
     EXPECT_EQ(result.exception->fault, GuestFault::BudgetExceeded);
-#else
+    EXPECT_GE(elapsed, std::chrono::milliseconds(800))
+        << "the watchdog fired at " << elapsed.count()
+        << " ms — the worker must get its full four-beat grace";
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000))
+        << "detection + SIGKILL + reap measured " << elapsed.count() << " ms";
+#endif
+}
+
+// ADR-0010: every way a run ends — a normal return, the watchdog's kill
+// of a wedged runtime, and the host's interruption of a busy guest —
+// goes through ONE teardown, so each route must leave exactly as many
+// descriptors open as it found (the ring's two eventfds, the result
+// pipe and the space's memfd are all parent-side teardown resources).
+// The ASan legs run this with detect_leaks=1, so the leak check rides
+// along.
+TEST(NativeExecutionTest, WorkerTerminationRoutesLeaveNoFileDescriptorsBehind) {
+#if defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "forked native execution is not exercised under TSan";
+#endif
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    GTEST_SKIP() << "forked native execution is not exercised under TSan";
+#endif
+#endif
+#if !defined(__linux__) || !defined(__x86_64__)
     GTEST_SKIP() << "native-host slice currently requires x86-64 Linux";
+#else
+    const std::size_t before = CountOpenFds();
+    api::ApiRegistry standalone_registry;
+    {   // Route 1: a normal guest return.
+        AddressSpace space(4ull << 20, 0x58000000, "native-fds-return");
+        auto region = space.reserve_region_auto(space.page_size(), "native-code");
+        ASSERT_TRUE(region.ok());
+        ASSERT_TRUE(space.commit_region(region.value()).ok());
+        auto host = space.translate(region.value());
+        ASSERT_TRUE(host.ok());
+        const std::uint8_t code[] = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+        std::memcpy(host.value(), code, sizeof(code));
+        ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
+        NativeExecutionBackend backend(standalone_registry);
+        ASSERT_TRUE(backend.bind_execution_context(0x78, 0x88, space).ok());
+        ExecutionRequest req;
+        req.entry_va = region.value();
+        req.completion_va = kCompletionSentinel;
+        req.entry_spec.ret = xbox2pc::rt::abi::CallSpec::ReturnKind::Int;
+        cpu::CpuState cpu;
+        cpu.reset();
+        std::atomic<bool> interrupted{false};
+        const auto result = backend.run(req, cpu, interrupted);
+        EXPECT_EQ(result.outcome, Outcome::Returned);
+        EXPECT_EQ(result.return_value, 42u);
+    }
+    {   // Route 2: the watchdog kills a wedged runtime (busy guest).
+        AddressSpace space(4ull << 20, 0x58400000, "native-fds-watchdog");
+        auto region = space.reserve_region_auto(space.page_size(), "native-loop");
+        ASSERT_TRUE(region.ok());
+        ASSERT_TRUE(space.commit_region(region.value()).ok());
+        auto host = space.translate(region.value());
+        ASSERT_TRUE(host.ok());
+        const std::uint8_t code[] = {0xEB, 0xFE};   // jmp $
+        std::memcpy(host.value(), code, sizeof(code));
+        ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
+        NativeExecutionBackend backend(standalone_registry);
+        ASSERT_TRUE(backend.bind_execution_context(0x78, 0x88, space).ok());
+        ExecutionRequest req;
+        req.entry_va = region.value();
+        cpu::CpuState cpu;
+        cpu.reset();
+        std::atomic<bool> interrupted{false};
+        ASSERT_EQ(::setenv("XBOX2PC_TEST_WEDGE_RUNTIME", "1", 1), 0);
+        const auto result = backend.run(req, cpu, interrupted);
+        (void)::unsetenv("XBOX2PC_TEST_WEDGE_RUNTIME");
+        EXPECT_EQ(result.outcome, Outcome::Faulted);
+        ASSERT_TRUE(result.exception.has_value());
+        EXPECT_EQ(result.exception->fault, GuestFault::BudgetExceeded);
+    }
+    {   // Route 3: the host interrupts a busy guest (explicit termination).
+        AddressSpace space(4ull << 20, 0x58800000, "native-fds-interrupt");
+        auto region = space.reserve_region_auto(space.page_size(), "native-loop");
+        ASSERT_TRUE(region.ok());
+        ASSERT_TRUE(space.commit_region(region.value()).ok());
+        auto host = space.translate(region.value());
+        ASSERT_TRUE(host.ok());
+        const std::uint8_t code[] = {0xEB, 0xFE};   // jmp $
+        std::memcpy(host.value(), code, sizeof(code));
+        ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
+        NativeExecutionBackend backend(standalone_registry);
+        ASSERT_TRUE(backend.bind_execution_context(0x78, 0x88, space).ok());
+        ExecutionRequest req;
+        req.entry_va = region.value();
+        cpu::CpuState cpu;
+        cpu.reset();
+        std::atomic<bool> interrupted{false};
+        std::thread interrupter([&interrupted] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            interrupted.store(true, std::memory_order_release);
+        });
+        const auto result = backend.run(req, cpu, interrupted);
+        interrupter.join();
+        EXPECT_EQ(result.outcome, Outcome::Interrupted);
+    }
+    EXPECT_EQ(CountOpenFds(), before)
+        << "a worker termination route leaked descriptors";
+#endif
+}
+
+// ADR-0010: PR_SET_PDEATHSIG — the worker dies with its parent. The
+// helper process starts a busy-guest run on a thread (making the helper
+// a MULTITHREADED parent of the worker: the raw-clone runtime thread's
+// whole reason for existing), publishes the worker's pid and exits
+// normally (exit_group). A worker whose parent died must be dead; a
+// surviving busy worker (PDEATHSIG not armed) would spin forever and
+// fail the bounded poll below.
+TEST(NativeExecutionTest, WorkerDiesWithItsParentPdeathsig) {
+#if defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "forked native execution is not exercised under TSan";
+#endif
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    GTEST_SKIP() << "forked native execution is not exercised under TSan";
+#endif
+#endif
+#if !defined(__linux__) || !defined(__x86_64__)
+    GTEST_SKIP() << "native-host slice currently requires x86-64 Linux";
+#else
+    int pid_pipe[2];
+    ASSERT_EQ(::pipe(pid_pipe), 0);
+    const pid_t helper = ::fork();
+    ASSERT_GE(helper, 0);
+    if (helper == 0) {
+        // A single-threaded helper (freshly forked from the test
+        // process): free to use the full runtime here. The WORKER fork
+        // below happens from a helper thread — the multithreaded-parent
+        // case the child's async-signal-safe path exists for.
+        ::close(pid_pipe[0]);
+        AddressSpace space(4ull << 20, 0x59000000, "native-pdeathsig");
+        auto region = space.reserve_region_auto(space.page_size(), "native-loop");
+        if (!region.ok()) ::_exit(90);
+        if (!space.commit_region(region.value()).ok()) ::_exit(91);
+        auto host = space.translate(region.value());
+        if (!host.ok()) ::_exit(92);
+        const std::uint8_t code[] = {0xEB, 0xFE};   // jmp $
+        std::memcpy(host.value(), code, sizeof(code));
+        if (!space.protect_region(region.value(), MemProtect::ReadExecute).ok())
+            ::_exit(93);
+        api::ApiRegistry registry;
+        NativeExecutionBackend backend(registry);
+        if (!backend.bind_execution_context(0x79, 0x89, space).ok()) ::_exit(94);
+        std::atomic<bool> interrupted{false};
+        ExecutionRequest req;
+        req.entry_va = region.value();
+        cpu::CpuState cpu;
+        cpu.reset();
+        std::thread serve([&] { (void)backend.run(req, cpu, interrupted); });
+        // Discover the worker pid (the helper's only child). The pid
+        // appears at the worker's fork; PDEATHSIG is armed in its first
+        // instructions — the wait below closes that race with margin.
+        std::uint64_t worker = 0;
+        for (int i = 0; i < 500 && worker == 0; ++i) {
+            std::ifstream children("/proc/self/children");
+            if (children) {
+                children >> worker;
+                if (!children) worker = 0;
+            }
+            if (worker == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (worker != 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto wrote = ::write(pid_pipe[1], &worker, sizeof(worker));
+        // exit_group: the serve thread dies with the helper, and the
+        // worker's PDEATHSIG (armed against that thread) must fire.
+        ::_exit(wrote == static_cast<ssize_t>(sizeof(worker)) && worker != 0 ? 0 : 95);
+    }
+    ::close(pid_pipe[1]);
+    std::uint64_t worker = 0;
+    ASSERT_EQ(::read(pid_pipe[0], &worker, sizeof(worker)),
+              static_cast<ssize_t>(sizeof(worker)))
+        << "the helper published no worker pid";
+    ::close(pid_pipe[0]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(helper, &status, 0), helper);
+    bool gone = false;
+    for (int i = 0; i < 100 && !gone; ++i) {
+        gone = ProcessIsDeadOrGone(static_cast<pid_t>(worker));
+        if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(gone) << "worker pid " << worker
+                      << " survived its parent's death (PDEATHSIG not armed?)";
 #endif
 }
 
@@ -2413,7 +2711,7 @@ TEST(NativeExecutionTest, RunsNoImportPeEntryFromLoaderMappedImage) {
         image.size(), &resolver, load_diagnostics, loaded);
     ASSERT_TRUE(image_handle.ok()) << loaded.error;
 
-    NativeExecutionBackend backend(world.reg, std::chrono::milliseconds(1000));
+    NativeExecutionBackend backend(world.reg);
     ASSERT_TRUE(backend.bind_execution_context(
         process->pid_value(), 0x84, process->address_space()).ok());
     ExecutionRequest req;
@@ -2456,7 +2754,7 @@ TEST(NativeExecutionTest, RejectsGuestStackRequests) {
     ASSERT_TRUE(space.protect_region(region.value(), MemProtect::ReadExecute).ok());
 
     api::ApiRegistry standalone_registry;
-    NativeExecutionBackend backend(standalone_registry, std::chrono::milliseconds(1000));
+    NativeExecutionBackend backend(standalone_registry);
     ASSERT_TRUE(backend.bind_execution_context(0x75, 0x85, space).ok());
     auto run_with_stack = [&](std::uint64_t stack_top, std::uint64_t stack_size) {
         ExecutionRequest req;
@@ -2898,6 +3196,149 @@ TEST(ExecutionControlTest, ManagedThreadConstructorBindsIdentityAndGate) {
     EXPECT_TRUE(engine.step_called);
     EXPECT_EQ(engine.step_control, managed_thread.execution_control().get());
     EXPECT_TRUE(context.destroy().ok());
+}
+
+// ── M12 P0: imports bound by --unimplemented=trap|zero ─────────────────────
+//
+// An import without an implementation can be bound (ApiResolver with a
+// non-strict UnimplementedPolicy) so the image loads. The engine then sees
+// an ApiBindingInfo with `unimplemented` set: trap must end the run with a
+// typed fault naming the import; zero must answer 0 and continue at the
+// caller's return address, like any marshalled import.
+
+TEST(EngineTest, UnimplementedImportTrapNamesTheImport) {
+    ExecWorld w;
+    auto [process_handle, process] = w.new_process("unimplemented-trap.exe");
+    const auto pid_result = w.pm.resolve_pid(process_handle);
+    ASSERT_TRUE(pid_result.ok());
+    const auto pid = pid_result.value();
+
+    ModuleDescriptor module;
+    module.module_name = "unimplemented-trap.exe";
+    module.is_valid_pe = true;
+    ASSERT_TRUE(w.pm.initialize_process(process_handle, module, RuntimeConfig{}).ok());
+    ASSERT_TRUE(w.pm.start_process(process_handle).ok());
+
+    guest::GuestMemory mem(process->address_space());
+    std::uint64_t code_va = 0;
+    std::uint64_t stack_va = 0;
+    scratch_region(*process, 0x1000, &code_va);
+    scratch_region(*process, 0x1000, &stack_va);
+    ASSERT_TRUE(mem.write_u8(code_va + 0x100, 0xC3).ok()); // guest RET
+    ASSERT_TRUE(process->address_space().protect_region(
+        code_va, MemProtect::ReadExecute).ok());
+
+    // A Win32-range address no descriptor and no implementation owns.
+    constexpr std::uint64_t binding = 0x51010021ull;
+    constexpr std::uint64_t tid = 0x93;
+    const std::uint64_t rsp = stack_va + 0x100;
+    ASSERT_TRUE(mem.write_u64(rsp, code_va + 0x100).ok());
+
+    auto config = ExecutionConfig::default_validated();
+    ASSERT_TRUE(config.ok());
+    DeterministicBackend backend(w.reg, config.value());
+    ASSERT_TRUE(backend.bind_execution_context(
+        pid, tid, process->address_space()).ok());
+
+    ExecutionRequest request;
+    request.entry_va = binding;
+    request.stack_top_va = stack_va + 0x1000;
+    request.stack_size = 0x1000;
+    request.completion_va = kCompletionSentinel;
+    request.api_binding_values.push_back(binding);
+    ApiBindingInfo stub;
+    stub.value = binding;
+    stub.library = "user32";
+    stub.export_name = "CreateWindowExW";
+    stub.unimplemented = true;   // trap
+    request.api_bindings.push_back(stub);
+
+    cpu::CpuState cpu_state;
+    cpu_state.reset();
+    cpu_state.set_reg(cpu::Gpr::Sp, rsp);
+    cpu_state.rip = binding;
+    std::atomic<bool> interrupted{false};
+    const auto result = backend.run(request, cpu_state, interrupted);
+
+    EXPECT_EQ(result.outcome, Outcome::Faulted);
+    EXPECT_EQ(result.api_calls, 1u);
+    EXPECT_EQ(result.unimplemented_calls, 1u);
+    EXPECT_EQ(result.first_unimplemented, std::string("user32!CreateWindowExW"));
+    ASSERT_TRUE(result.exception.has_value());
+    EXPECT_EQ(result.exception->fault, GuestFault::UnimplementedApi);
+    EXPECT_EQ(result.exception->recoverability, Recoverability::Fatal);
+    EXPECT_NE(result.exception->detail.find("unimplemented import called: user32!CreateWindowExW"),
+              std::string::npos);
+    (void)w.pm.terminate_process(process_handle, 0);
+}
+
+TEST(EngineTest, UnimplementedImportZeroReturnsZeroAndContinues) {
+    ExecWorld w;
+    auto [process_handle, process] = w.new_process("unimplemented-zero.exe");
+    const auto pid_result = w.pm.resolve_pid(process_handle);
+    ASSERT_TRUE(pid_result.ok());
+    const auto pid = pid_result.value();
+
+    ModuleDescriptor module;
+    module.module_name = "unimplemented-zero.exe";
+    module.is_valid_pe = true;
+    ASSERT_TRUE(w.pm.initialize_process(process_handle, module, RuntimeConfig{}).ok());
+    ASSERT_TRUE(w.pm.start_process(process_handle).ok());
+
+    guest::GuestMemory mem(process->address_space());
+    std::uint64_t code_va = 0;
+    std::uint64_t stack_va = 0;
+    scratch_region(*process, 0x1000, &code_va);
+    scratch_region(*process, 0x1000, &stack_va);
+    ASSERT_TRUE(mem.write_u8(code_va + 0x100, 0xC3).ok()); // guest RET
+    ASSERT_TRUE(process->address_space().protect_region(
+        code_va, MemProtect::ReadExecute).ok());
+
+    constexpr std::uint64_t binding = 0x51010022ull;
+    constexpr std::uint64_t tid = 0x94;
+    const std::uint64_t rsp = stack_va + 0x100;
+    // The "caller": a return address, then the entry's own return to the
+    // completion sentinel (the contract of the dispatch test above).
+    ASSERT_TRUE(mem.write_u64(rsp, code_va + 0x100).ok());
+    ASSERT_TRUE(mem.write_u64(rsp + 8, kCompletionSentinel).ok());
+
+    auto config = ExecutionConfig::default_validated();
+    ASSERT_TRUE(config.ok());
+    DeterministicBackend backend(w.reg, config.value());
+    ASSERT_TRUE(backend.bind_execution_context(
+        pid, tid, process->address_space()).ok());
+
+    ExecutionRequest request;
+    request.entry_va = binding;
+    request.stack_top_va = stack_va + 0x1000;
+    request.stack_size = 0x1000;
+    request.completion_va = kCompletionSentinel;
+    request.api_binding_values.push_back(binding);
+    ApiBindingInfo stub;
+    stub.value = binding;
+    stub.library = "kernel32";
+    stub.export_name = "Sleep";
+    stub.unimplemented = true;
+    stub.unimplemented_returns_zero = true;
+    request.api_bindings.push_back(stub);
+
+    cpu::CpuState cpu_state;
+    cpu_state.reset();
+    cpu_state.set_reg(cpu::Gpr::Sp, rsp);
+    cpu_state.set_reg(cpu::Gpr::Rax, 0x1234u);   // the stub must replace this
+    cpu_state.rip = binding;
+    std::atomic<bool> interrupted{false};
+    const auto result = backend.run(request, cpu_state, interrupted);
+
+    EXPECT_EQ(result.outcome, Outcome::Returned);
+    EXPECT_EQ(result.api_calls, 1u);
+    EXPECT_EQ(result.unimplemented_calls, 1u);
+    EXPECT_EQ(result.first_unimplemented, std::string("kernel32!Sleep"));
+    EXPECT_EQ(result.return_value, 0u);
+    EXPECT_EQ(cpu_state.reg(cpu::Gpr::Rax), 0u);
+    EXPECT_EQ(cpu_state.rip, code_va + 0x100);  // resumed in the caller
+    EXPECT_FALSE(result.exception.has_value());
+    (void)w.pm.terminate_process(process_handle, 0);
 }
 
 int main(int argc, char** argv) {

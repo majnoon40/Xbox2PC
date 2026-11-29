@@ -176,8 +176,15 @@ public:
     // ── lifecycle ──
     // create_process: registers the object, allocates the address space;
     // failure rolls back registration (no partial leaks). State Created.
+    // xbox_base 0 selects the default per-process base formula
+    // (0x10000000 * ((pid % 256) + 1)); a nonzero value places the process
+    // space at that guest VA (must be page-aligned) — the ADR-0009
+    // preferred-base CI leg uses it to load a no-relocation image at the
+    // default PE base 0x140000000, which the run-path default (pid 1 →
+    // 0x20000000) cannot contain.
     Result<Handle> create_process(const std::string& image_name,
-                                  std::uint64_t space_capacity = 16ull << 20);
+                                  std::uint64_t space_capacity = 16ull << 20,
+                                  std::uint64_t xbox_base = 0);
     // initialize_process: feeds the M1/M2 module descriptor + config;
     // failure rolls the process back to Created (space + threads kept
     // intact, descriptors dropped) — the documented rollback contract.

@@ -259,7 +259,8 @@ ProcessManager::~ProcessManager() {
 }
 
 Result<Handle> ProcessManager::create_process(const std::string& image_name,
-                                              std::uint64_t space_capacity) {
+                                              std::uint64_t space_capacity,
+                                              std::uint64_t xbox_base) {
     if (image_name.empty()) {
         return Result<Handle>(RuntimeErrc::InvalidArgument, "empty image name");
     }
@@ -270,9 +271,17 @@ Result<Handle> ProcessManager::create_process(const std::string& image_name,
     }
     const std::uint64_t pid = next_pid_.fetch_add(1, std::memory_order_acq_rel);
     // Xbox-address base for the process space (design choice documented:
-    // 0x10000000 per process; distinct from typical host mappings).
+    // 0x10000000 per process; distinct from typical host mappings). An
+    // explicit base (ADR-0009 preferred-base leg) overrides the formula;
+    // it must be page-aligned and nonzero.
+    if (xbox_base == 0) {
+        xbox_base = 0x10000000ull * ((pid % 256) + 1);
+    } else if (xbox_base & 0xFFFull) {
+        return Result<Handle>(RuntimeErrc::InvalidArgument,
+                              "process space base must be page-aligned");
+    }
     auto proc = std::make_unique<ManagedProcess>(pid, image_name, space_capacity,
-                                                 0x10000000ull * ((pid % 256) + 1));
+                                                 xbox_base);
     auto reg = objects_.register_object(std::move(proc));
     if (!reg.ok()) {
         return Result<Handle>(reg.errc(), reg.context());

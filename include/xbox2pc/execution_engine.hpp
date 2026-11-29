@@ -127,6 +127,13 @@ struct ExecutionResult {
     cpu::CpuSnapshot cpu;
     // Registered-API calls marshalled during this run.
     std::uint32_t api_calls = 0;
+    // M12 P0: calls that reached an import bound as unimplemented, and the
+    // first one reached ("library!export"). Zero and empty when none did.
+    std::uint32_t unimplemented_calls = 0;
+    std::string first_unimplemented;
+    // M12 P0.4 telemetry: the last 64 imported-API identities, in call order
+    // (telemetry.hpp). Empty when no import was called.
+    std::vector<std::string> api_trace;
 };
 
 // ── the engine interface ──────────────────────────────────────────────────
@@ -140,7 +147,15 @@ struct ApiBindingInfo {
     std::string export_name;
     bool by_ordinal = false;
     std::uint32_t ordinal = 0;
+    // M12 P0: bound by --unimplemented=trap|zero (see api_compat.hpp), not by
+    // a registered implementation. Trap faults a call with
+    // GuestFault::UnimplementedApi; Zero answers 0 and the guest continues.
+    bool unimplemented = false;
+    bool unimplemented_returns_zero = false;
 };
+
+// "library!export" (or "library!#ordinal") for reports and fault details.
+std::string binding_identity(const ApiBindingInfo& binding);
 
 // Alias the M3-managed-thread gate for execution requests and backends.
 using ExecutionControl = CooperativeExecutionGate;
@@ -175,6 +190,10 @@ struct ExecutionRequest {
     // Guest VA of the mapped TEB for the executing thread (0 = none);
     // the native child installs it as GS base.
     std::uint64_t guest_teb_va = 0;
+    // M12 P0.4 telemetry (XBOX2PC_WATCH): RVAs, relative to the image base
+    // bound in `unwind`, of guest u32s to log when their value changes.
+    // Sampled at imported-API call boundaries by both backends.
+    std::vector<std::uint32_t> watch_rvas;
 
     // ── M11 Phase 6: exception dispatch context ─────────────────────────
     // When an imported API raises a guest exception (RaiseException), the
@@ -310,11 +329,18 @@ private:
 // fatal child signals classify into structured guest faults. The child
 // contains host faults; it is NOT a security sandbox and must only be
 // used with trusted, unencumbered test code.
+//
+// ADR-0010 (M12 P1 item 3): the forked child is a managed WORKER — a
+// dedicated runtime thread (never a guest thread) beats the ring page's
+// heartbeat every 200 ms, the serve loop's watchdog declares the worker
+// hung after four missed beats and SIGKILLs + reaps it, PR_SET_PDEATHSIG
+// couples the worker's death to its parent's, and every way a run can
+// end (return, ExitProcess, fault, interruption, watchdog) goes through
+// one teardown. The M11 wall-clock run deadline is deleted: a
+// compute-busy guest whose runtime keeps beating is NOT killed.
 class NativeExecutionBackend final : public IExecutionEngine {
 public:
-    explicit NativeExecutionBackend(
-        api::ApiRegistry& registry,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
+    explicit NativeExecutionBackend(api::ApiRegistry& registry);
     const char* engine_kind() const override { return "native-host"; }
     const char* engine_description() const override {
         return "x86-64 Linux native entry execution in a fault-contained child process "
@@ -338,7 +364,6 @@ private:
     std::uint64_t pid_ = 0;
     std::uint64_t tid_ = 0;
     GuestThreadEnvironment* thread_environment_ = nullptr;
-    std::chrono::milliseconds timeout_;
 };
 
 // ── the marshalling bridge ────────────────────────────────────────────────
