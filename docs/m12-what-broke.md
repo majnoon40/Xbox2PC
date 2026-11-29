@@ -489,3 +489,38 @@ keeps one reader (the serve loop), so no token can be stolen at all.
 The extended benchmark then ran 16/32 oversubscribed producers and the
 frame workload to completion with end-to-end checksum verification; the
 numbers in ADR-0002/0003 come from the fixed protocol only.
+
+## 19. The interrupted and deadline paths closed the worker's result pipe twice (found by the item-3 teardown work; fixed)
+
+**Symptom.** None observed — a latent bug found by reading the run path
+while unifying its teardown for the persistent worker (P1 item 3,
+ADR-0010). The serve loop's result-pipe read block closed
+`result_pipe[0]` unconditionally, and then BOTH the interrupted path and
+the deadline path closed the same descriptor again on their way out.
+
+**Cause.** Copy-paste teardown: each error path carried its own
+`::close(result_pipe[0])` + thunk `munmap`, and the interrupted/deadline
+returns were written against an earlier shape of the function in which
+the read block did not yet own the close. The second close therefore
+returned EBADF harmlessly in isolation — but an EBADF close on a
+descriptor number is one refactor away from closing a descriptor the
+runtime had already recycled to something else (an eventfd, the memfd),
+which would have failed in a way nothing in the run path could explain.
+
+**Fix.** ADR-0010's one-teardown rule: a scope guard owns the pipe's
+read end and the thunk-page mapping (each closed exactly once, on every
+exit route), the ring with its eventfds dies with its `unique_ptr`, and
+a single `kill_and_reap` helper serves every route that must end the
+worker. The double-close sites are deleted with the deadline itself (the
+M11 timeout machinery became the heartbeat watchdog, so the deadline
+path no longer exists).
+
+**Proof.** `NativeExecutionTest.WorkerTerminationRoutesLeaveNoFileDe
+scriptorsBehind` and `M12NativeRun.EveryTerminationRouteLeavesNoFileDe
+scriptorsBehind` count the process's open descriptors before and after
+every termination route (return, ExitProcess, trap kill, watchdog kill,
+interruption) and require exact parity — a close-on-recycled-fd or a
+leak of either kind fails the count. The ASan legs run the engine-level
+test with `detect_leaks=1`. All six gcc configurations and both CLI
+routes are green (33 of 33 tests each; the assertions are in every leg
+CI runs).

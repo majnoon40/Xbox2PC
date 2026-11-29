@@ -71,6 +71,9 @@ struct GuestIdentityMap {
 };
 
 // Child state shared with the SIGTRAP handler (single thread: plain data).
+// ADR-0010 (item 3): the worker's runtime-thread control — the heartbeat
+// destination and the test-only wedge injection cross the fork as plain
+// data, set parent-side before the fork.
 struct ChildRunState {
     void* ring = nullptr;              // ImportRing* (opaque here)
     ImportThunkTable* imports = nullptr;
@@ -80,6 +83,15 @@ struct ChildRunState {
     volatile bool exit_requested = false;
     volatile bool faulted = false;
     volatile long fault_signal = 0;
+    // ADR-0010: the ring page's heartbeat counter (beaten by the runtime
+    // thread; the parent's watchdog acquire-loads it).
+    volatile std::uint64_t* hb_seq = nullptr;
+    // Test-only fault injection (XBOX2PC_TEST_WEDGE_RUNTIME, read
+    // parent-side): the runtime thread wedges right after its first beat
+    // so the watchdog's kill budget can be measured end to end.
+    bool wedge_runtime_for_test = false;
+    // The parent's pid at fork time, for the PDEATHSIG race check.
+    std::uint64_t parent_pid = 0;
 };
 
 // Install GS = teb_host. Returns false on arch_prctl failure.
@@ -95,6 +107,23 @@ bool child_write_thunks(void* thunk_host, std::uint32_t import_count);
 // the run honestly instead of unmapping something. Returns false on
 // failure; the caller maps the failure to a distinct child exit code.
 bool child_map_guest_identity(const GuestIdentityMap& plan);
+
+// ADR-0010 (item 3): arm PR_SET_PDEATHSIG so the worker dies with its
+// parent (SIGKILL — certain death even when wedged). Returns false when
+// prctl fails or the parent already died (the fork/prctl race): the
+// caller _exits so an orphaned worker never runs guest code.
+bool child_set_pdeathsig(std::uint64_t parent_pid);
+
+// ADR-0010 (item 3): start the worker's DEDICATED runtime thread — never
+// a guest thread — on a raw clone(CLONE_THREAD) stack outside the guest
+// space. The thread beats the ring page's hb_seq counter every 200 ms
+// for as long as the worker's runtime is healthy (a compute-busy guest
+// never stops it), or parks forever when wedge_runtime_for_test is set.
+// Returns false when the stack or the clone fails; the caller _exits.
+// Async-signal-safe: mmap + the raw clone syscall only, and the thread
+// body itself uses nothing but raw syscalls (safe even when the fork
+// came from a multithreaded parent).
+bool child_start_runtime_thread(const ChildRunState& state);
 
 // SIGTRAP handler: dispatch through the ring, fix up the context.
 // Installed by child_install_traps(); also catches fatal signals

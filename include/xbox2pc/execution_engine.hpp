@@ -329,11 +329,18 @@ private:
 // fatal child signals classify into structured guest faults. The child
 // contains host faults; it is NOT a security sandbox and must only be
 // used with trusted, unencumbered test code.
+//
+// ADR-0010 (M12 P1 item 3): the forked child is a managed WORKER — a
+// dedicated runtime thread (never a guest thread) beats the ring page's
+// heartbeat every 200 ms, the serve loop's watchdog declares the worker
+// hung after four missed beats and SIGKILLs + reaps it, PR_SET_PDEATHSIG
+// couples the worker's death to its parent's, and every way a run can
+// end (return, ExitProcess, fault, interruption, watchdog) goes through
+// one teardown. The M11 wall-clock run deadline is deleted: a
+// compute-busy guest whose runtime keeps beating is NOT killed.
 class NativeExecutionBackend final : public IExecutionEngine {
 public:
-    explicit NativeExecutionBackend(
-        api::ApiRegistry& registry,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
+    explicit NativeExecutionBackend(api::ApiRegistry& registry);
     const char* engine_kind() const override { return "native-host"; }
     const char* engine_description() const override {
         return "x86-64 Linux native entry execution in a fault-contained child process "
@@ -357,7 +364,6 @@ private:
     std::uint64_t pid_ = 0;
     std::uint64_t tid_ = 0;
     GuestThreadEnvironment* thread_environment_ = nullptr;
-    std::chrono::milliseconds timeout_;
 };
 
 // ── the marshalling bridge ────────────────────────────────────────────────

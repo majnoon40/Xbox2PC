@@ -23,7 +23,16 @@ What the child legitimately needs (the current run path):
 - the import-call ring (shared pages + two eventfd doorbells) and the
   result pipe,
 - crash telemetry paths (`write`, `sigaction`, `sigaltstack`),
-- `_exit` and the completion sentinel.
+- `_exit` and the completion sentinel,
+- the worker's DEDICATED runtime thread (ADR-0010, P1 item 3): created
+  with a raw `clone(CLONE_THREAD)` after the identity map, on a private
+  `mmap`ed stack outside the guest space; the thread beats the ring
+  page's heartbeat with `clock_nanosleep` between beats. The filter's
+  allowlist must therefore admit `clone` (runtime thread creation only —
+  the thread is started before guest entry and guest code never gets a
+  clone of its own through the filter) and `clock_nanosleep` for the
+  runtime thread, plus `pause` while the wedge fault injection is armed
+  in tests (`XBOX2PC_TEST_WEDGE_RUNTIME`, never in production runs).
 
 ## Syscalls denied for the child — recorded decisions
 

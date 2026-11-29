@@ -19,7 +19,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -236,6 +238,38 @@ RunResult RunFixture(const std::filesystem::path& exe, const std::filesystem::pa
     return r;
 }
 
+// ADR-0010 (M12 P1 item 3): a compute-busy guest — no imports, just
+// `jmp $`. With a healthy runtime thread this guest is NEVER killed by
+// the watchdog (its runtime keeps beating); with the runtime wedged
+// (XBOX2PC_TEST_WEDGE_RUNTIME) the watchdog's kill is the only thing
+// that ends the run.
+[[maybe_unused]] std::vector<std::uint8_t> MakeBusyLoopImage() {
+    PeBuildSpec s;   // no imports: strict policy has nothing to refuse
+    // One relocation like every other movable fixture: the run space
+    // sits below the default PE base, so a no-reloc image cannot load.
+    s.reloc_blocks = {{0x2000, {{10, 0x2000, 0}}}};
+    s.text_payloads.push_back({0x1000, {0xEB, 0xFE}});   // jmp $
+    return PeBuilder(s).build();
+}
+
+// Count this process's open descriptors (the termination-routes leak
+// check below); the directory's own fd is excluded.
+[[maybe_unused]] std::size_t OpenFdCount() {
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr) return static_cast<std::size_t>(-1);
+    std::size_t count = 0;
+    const int dir_fd = ::dirfd(dir);
+    while (const dirent* entry = ::readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        char* end = nullptr;
+        const long fd = std::strtol(entry->d_name, &end, 10);
+        if (end == nullptr || *end != '\0' || fd == dir_fd) continue;
+        ++count;
+    }
+    ::closedir(dir);
+    return count;
+}
+
 }  // namespace
 
 TEST(M12Run, StrictPolicyRefusesToLoadAndReportsEveryMissingImport) {
@@ -421,6 +455,49 @@ TEST(M12NativeRun, HundredConsecutiveRunsProduceByteIdenticalReports) {
             ASSERT_EQ(behavior, first) << "run " << i << " diverged from run 0";
         }
     }
+    std::filesystem::remove_all(dir);
+}
+
+// ADR-0010 (M12 P1 item 3): every way `xbox2pc run` can end — the guest
+// returns through ExitProcess (the explicit-termination wire), the
+// trap policy kills the worker at an unimplemented import, and the
+// watchdog kills a worker whose runtime stopped beating — goes through
+// ONE teardown, so each route must leave this process with exactly as
+// many open descriptors as it found, and the watchdog route must report
+// the typed budget-exceeded fault naming the missed heartbeats.
+TEST(M12NativeRun, EveryTerminationRouteLeavesNoFileDescriptorsBehind) {
+    const auto dir = Scratch("native-termination-fds");
+    const auto exit_exe = WriteBytes(dir, "exit.exe",
+                                     MakeExitProcessImage("kernel32.dll", 44));
+    const auto trap_exe = WriteBytes(dir, "stub.exe", MakeStubCallImage());
+    const auto busy_exe = WriteBytes(dir, "busy.exe", MakeBusyLoopImage());
+    const std::size_t before = OpenFdCount();
+
+    {   // Explicit guest termination: ExitProcess(44).
+        const auto r = RunFixture(exit_exe, dir, "term-exit", "native", Policy::Strict);
+        EXPECT_EQ(r.rc, 0) << r.json;
+        EXPECT_TRUE(r.has("\"outcome\": \"returned\"")) << r.json;
+        EXPECT_TRUE(r.has("\"exit_code\": 44")) << r.json;
+        EXPECT_TRUE(r.has("\"api_calls\": 1")) << r.json;
+    }
+    {   // The trap policy's kill at an unimplemented import.
+        const auto r = RunFixture(trap_exe, dir, "term-trap", "native", Policy::Trap);
+        EXPECT_EQ(r.rc, 1) << r.json;
+        EXPECT_TRUE(r.has("\"outcome\": \"faulted\"")) << r.json;
+        EXPECT_TRUE(r.has("\"unimplemented_calls\": 1")) << r.json;
+    }
+    {   // The watchdog's kill of a wedged runtime under a busy guest.
+        ASSERT_EQ(::setenv("XBOX2PC_TEST_WEDGE_RUNTIME", "1", 1), 0);
+        const auto r = RunFixture(busy_exe, dir, "term-watchdog", "native",
+                                  Policy::Strict);
+        (void)::unsetenv("XBOX2PC_TEST_WEDGE_RUNTIME");
+        EXPECT_EQ(r.rc, 1) << r.json;
+        EXPECT_TRUE(r.has("\"outcome\": \"faulted\"")) << r.json;
+        EXPECT_TRUE(r.has("missed 4 heartbeats")) << r.json;
+        EXPECT_TRUE(r.has("budget-exceeded")) << r.json;
+    }
+    EXPECT_EQ(OpenFdCount(), before)
+        << "a termination route leaked descriptors through the run path";
     std::filesystem::remove_all(dir);
 }
 

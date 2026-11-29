@@ -58,6 +58,7 @@ ImportRing* ImportRing::create() {
     auto* page = static_cast<RingPage*>(mapping);
     page->req_seq = 0;
     page->rpl_seq = 0;
+    page->hb_seq = 0;   // ADR-0010: the worker heartbeat starts at zero
     // eventfd(0): semaphore semantics — each bump is one token.
     const int ev_req = static_cast<int>(::syscall(SYS_eventfd2, 0, 0));
     const int ev_rpl = static_cast<int>(::syscall(SYS_eventfd2, 0, 0));

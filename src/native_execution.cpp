@@ -64,11 +64,8 @@ std::uint64_t ring_req_seq(native::ImportRing* ring) {
 }
 }  // namespace
 
-NativeExecutionBackend::NativeExecutionBackend(api::ApiRegistry& registry,
-                                               std::chrono::milliseconds timeout)
-    : registry_(registry), timeout_(timeout) {
-    if (timeout_.count() <= 0) timeout_ = std::chrono::milliseconds(1000);
-}
+NativeExecutionBackend::NativeExecutionBackend(api::ApiRegistry& registry)
+    : registry_(registry) {}
 
 Result<void> NativeExecutionBackend::bind_execution_context(
     std::uint64_t process_id, std::uint64_t thread_id, AddressSpace& space) {
@@ -304,6 +301,16 @@ ExecutionResult NativeExecutionBackend::run(
         }
     }
     child_state.identity = &identity;
+    // ADR-0010: the runtime-thread control, published to the child as
+    // plain data before the fork. The heartbeat beats the ring page's
+    // counter. The wedge injection is TEST-ONLY (XBOX2PC_TEST_WEDGE_
+    // RUNTIME): it makes the runtime thread park right after its first
+    // beat so the watchdog's detection + SIGKILL + reap budget can be
+    // measured end to end.
+    child_state.hb_seq = &ring->page()->hb_seq;
+    child_state.parent_pid = static_cast<std::uint64_t>(::getpid());
+    child_state.wedge_runtime_for_test =
+        std::getenv("XBOX2PC_TEST_WEDGE_RUNTIME") != nullptr;
 
     // Parent-side IAT patch: point every bound import's slot at its
     // thunk (page at the synthetic binding base). Done here so the child
@@ -369,12 +376,20 @@ ExecutionResult NativeExecutionBackend::run(
     }
     if (child == 0) {
         // ── child: everything after here must be async-signal-safe ──
+        // ADR-0010: die with the parent (SIGKILL) — armed FIRST, before
+        // anything can block, and race-checked against the parent's pid.
+        if (!native::child_set_pdeathsig(child_state.parent_pid)) ::_exit(127);
         native::child_install_traps(&child_state);
         // ADR-0009: identity first — the space's memfd at the guest VAs,
         // so guest VA == host VA from here on. MAP_FIXED_NOREPLACE fails
         // the run honestly on any collision (sanitizer shadow, a library).
         if (!native::child_map_guest_identity(*child_state.identity))
             ::_exit(120);
+        // ADR-0010: the dedicated runtime thread (the heartbeat; never a
+        // guest thread) starts BEFORE the guest entry, so the worker is
+        // watchdog-covered for the whole run — including a compute-busy
+        // guest that never calls an import again.
+        if (!native::child_start_runtime_thread(child_state)) ::_exit(128);
         if (thunk_host != nullptr &&
             !native::child_write_thunks(thunk_host, imports->count))
             ::_exit(122);
@@ -407,7 +422,7 @@ ExecutionResult NativeExecutionBackend::run(
 
     ::close(result_pipe[1]);
 
-    // ── parent: serve the ring until the child exits ────────────────────
+    // ── parent: serve the ring until the worker exits ────────────────
     // Close the child's view of the parent-side fds? Both sides share the
     // same descriptors after fork — the parent keeps both doorbells open
     // and the child's exit is detected through waitpid, not EPIPE.
@@ -415,28 +430,67 @@ ExecutionResult NativeExecutionBackend::run(
     bool child_exited = false;
     telemetry::WatchLog watch(req.watch_rvas);
     int status = 0;
-    const auto deadline = std::chrono::steady_clock::now() + timeout_;
-    bool timed_out = false, was_interrupted = false;
+    bool was_interrupted = false, hung_runtime = false;
 
-    while (!child_exited && !timed_out && !was_interrupted) {
+    // ADR-0010: ONE teardown path for every way this run can end — the
+    // guest returns, ExitProcess, a fatal fault, an unimplemented trap,
+    // external interruption, or the watchdog below. The guard closes the
+    // result pipe and unmaps the thunk page exactly once each (until
+    // item 3 the interrupted and deadline paths closed the pipe a second
+    // time — a blind EBADF close that would have killed a recycled fd;
+    // what-broke entry 19), and the ring — eventfds included — dies with
+    // its unique_ptr at scope exit.
+    struct WorkerTeardown {
+        int pipe_fd = -1;
+        void* thunk = nullptr;
+        std::size_t thunk_bytes = 0;
+        ~WorkerTeardown() {
+            if (pipe_fd >= 0) ::close(pipe_fd);
+            if (thunk != nullptr) ::munmap(thunk, thunk_bytes);
+        }
+    } teardown;
+    teardown.pipe_fd = result_pipe[0];
+    teardown.thunk = thunk_host;
+    teardown.thunk_bytes = 4096;
+    thunk_host = nullptr;
+
+    const auto kill_and_reap = [&]() {
+        (void)::kill(child, SIGKILL);
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        child_exited = true;
+    };
+
+    // ADR-0010: the heartbeat watchdog — the M11 wall-clock deadline
+    // machinery reborn. The worker's DEDICATED runtime thread (never a
+    // guest thread) beats the ring page's hb_seq counter every 200 ms;
+    // four missed beats (no increase for > 800 ms) mean the RUNTIME is
+    // wedged, and the run ends in a SIGKILL + reap. A compute-busy guest
+    // is not a hang: its runtime thread keeps beating, so the guest runs
+    // until it exits or the host interrupts — the wall-clock deadline
+    // that killed busy guests is deleted.
+    constexpr auto kBeatPeriod = std::chrono::milliseconds(200);
+    constexpr int kMissedBeatsToHung = 4;
+    std::uint64_t last_beat = ring->heartbeat_seq();
+    auto last_beat_at = std::chrono::steady_clock::now();
+
+    while (!child_exited && !was_interrupted) {
         // Non-blocking reap first (avoids classifying a just-returned
-        // child as timed out).
+        // child as hung).
         const pid_t waited = ::waitpid(child, &status, WNOHANG);
         if (waited == child) {
             child_exited = true;
             break;
         }
         if (waited < 0 && errno != EINTR) {
-            (void)::kill(child, SIGKILL);
-            while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-            ::close(result_pipe[0]);
-            if (thunk_host != nullptr) ::munmap(thunk_host, 4096);
+            const int wait_errno = errno;
+            kill_and_reap();
             return fail(GuestFault::Internal,
-                        std::string("native child wait failed: ") + std::strerror(errno));
+                        std::string("native child wait failed: ") +
+                            std::strerror(wait_errno));
         }
 
-        // Serve pending ring requests (poll without blocking when the
-        // child already exited or a deadline looms).
+        // Serve pending ring requests (poll without blocking: the
+        // watchdog below must keep checking beats between bursts).
         bool served_any = false;
         while (served < ring_req_seq(ring.get())) {
             native::RequestSlot request{};
@@ -483,11 +537,7 @@ ExecutionResult NativeExecutionBackend::run(
                                    {static_cast<std::uint32_t>(native::ReplyStatus::Fatal),
                                     0, 0, {0, 0, 0, 0}});
                 served_any = true;
-                (void)::kill(child, SIGKILL);
-                while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-                child_exited = true;
-                ::close(result_pipe[0]);
-                if (thunk_host != nullptr) ::munmap(thunk_host, 4096);
+                kill_and_reap();
                 result.unimplemented_calls = 1;
                 result.first_unimplemented = binding_identity(binding);
                 return fail(GuestFault::UnimplementedApi,
@@ -572,11 +622,7 @@ ExecutionResult NativeExecutionBackend::run(
                                        {static_cast<std::uint32_t>(native::ReplyStatus::Fatal),
                                         0, 0, {0, 0, 0, 0}});
                     served_any = true;
-                    (void)::kill(child, SIGKILL);
-                    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-                    child_exited = true;
-                    ::close(result_pipe[0]);
-                    if (thunk_host != nullptr) ::munmap(thunk_host, 4096);
+                    kill_and_reap();
                     return fail(GuestFault::MarshalFailure,
                                 "unhandled guest exception 0x" +
                                     hex32(api_res.exception_code) +
@@ -593,11 +639,7 @@ ExecutionResult NativeExecutionBackend::run(
                                        {static_cast<std::uint32_t>(native::ReplyStatus::Fatal),
                                         0, 0, {0, 0, 0, 0}});
                     served_any = true;
-                    (void)::kill(child, SIGKILL);
-                    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-                    child_exited = true;
-                    ::close(result_pipe[0]);
-                    if (thunk_host != nullptr) ::munmap(thunk_host, 4096);
+                    kill_and_reap();
                     return fail(GuestFault::MarshalFailure,
                                 "unhandled guest exception 0x" +
                                     hex32(api_res.exception_code) +
@@ -636,11 +678,7 @@ ExecutionResult NativeExecutionBackend::run(
                                        {static_cast<std::uint32_t>(native::ReplyStatus::Fatal),
                                         0, 0, {0, 0, 0, 0}});
                     served_any = true;
-                    (void)::kill(child, SIGKILL);
-                    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-                    child_exited = true;
-                    ::close(result_pipe[0]);
-                    if (thunk_host != nullptr) ::munmap(thunk_host, 4096);
+                    kill_and_reap();
                     return fail(GuestFault::MarshalFailure,
                                 "unhandled guest exception 0x" +
                                     hex32(api_res.exception_code) +
@@ -676,17 +714,29 @@ ExecutionResult NativeExecutionBackend::run(
 
         if (child_exited) break;
         if (interrupted.load(std::memory_order_acquire)) {
+            // Explicit host-side termination (the interrupted flag is the
+            // run path's TerminateProcess): same kill-and-reap path as the
+            // watchdog, teardown below.
             was_interrupted = true;
             (void)::kill(child, SIGKILL);
             continue;
         }
-        if (std::chrono::steady_clock::now() >= deadline && !served_any) {
-            timed_out = true;
-            (void)::kill(child, SIGKILL);
-            continue;
+        // Heartbeat watchdog (ADR-0010): any hb_seq increase is a beat;
+        // none for four beat periods means the worker's runtime is wedged.
+        {
+            const auto beat = ring->heartbeat_seq();
+            const auto now = std::chrono::steady_clock::now();
+            if (beat != last_beat) {
+                last_beat = beat;
+                last_beat_at = now;
+            } else if (now - last_beat_at > kBeatPeriod * kMissedBeatsToHung) {
+                hung_runtime = true;
+                kill_and_reap();
+                break;
+            }
         }
         if (!served_any) {
-            // Nothing pending: wait for a doorbell token or child exit
+            // Nothing pending: wait for a doorbell token or worker exit
             // with a small sleep so the reap path stays live.
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -696,8 +746,7 @@ ExecutionResult NativeExecutionBackend::run(
         while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     }
     ring->parent_drain();
-    if (thunk_host != nullptr) ::munmap(thunk_host, 4096);
-    // Read the child's final RAX (best effort: a killed or crashed child
+    // Read the worker's final RAX (best effort: a killed or crashed worker
     // leaves none — the callers classify by exit status below).
     std::uint64_t return_value = 0;
     bool have_return = false;
@@ -705,7 +754,7 @@ ExecutionResult NativeExecutionBackend::run(
         std::uint8_t buf[8];
         std::size_t got = 0;
         while (got < sizeof(buf)) {
-            const auto n = ::read(result_pipe[0], buf + got, sizeof(buf) - got);
+            const auto n = ::read(teardown.pipe_fd, buf + got, sizeof(buf) - got);
             if (n < 0) { if (errno == EINTR) continue; break; }
             if (n == 0) break;
             got += static_cast<std::size_t>(n);
@@ -714,21 +763,22 @@ ExecutionResult NativeExecutionBackend::run(
             std::memcpy(&return_value, buf, sizeof(buf));
             have_return = true;
         }
-        ::close(result_pipe[0]);
     }
 
     if (was_interrupted) {
-        ::close(result_pipe[0]);
         result.outcome = Outcome::Interrupted;
         return result;
     }
-    if (timed_out) {
-        ::close(result_pipe[0]);
+    if (hung_runtime) {
+        // The watchdog spent its four-beat grace, then SIGKILLed and
+        // reaped the worker — detection plus kill plus reap is asserted
+        // under one second by NativeExecutionTest.WatchdogKillsAWedged-
+        // RuntimeThreadWithinBudget.
         return fail(GuestFault::BudgetExceeded,
-                    "native guest entry exceeded its child-process time limit");
+                    "the worker runtime missed 4 heartbeats (200 ms beat period); "
+                    "the watchdog killed and reaped the worker");
     }
-
-    // ── classify the child's exit ───────────────────────────────────────
+    // ── classify the worker's exit ───────────────────────────────────────
     if (WIFEXITED(status)) {
         const int code = WEXITSTATUS(status);
         if (code == 0) {

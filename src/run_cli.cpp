@@ -520,7 +520,11 @@ int run_file(const std::string& file, const std::optional<std::string>& json_out
     const char* used_backend = "deterministic-run";
 #if XBOX2PC_NATIVE_EXECUTION_ENABLED
     if (backend == "native") {
-        rt::exec::NativeExecutionBackend engine(w.reg, std::chrono::milliseconds(5000));
+        // ADR-0010: no wall-clock deadline any more — the managed worker
+        // carries the heartbeat watchdog inside the engine (a compute-busy
+        // guest with a healthy runtime is not a hang); an external
+        // interruption is the host's explicit termination.
+        rt::exec::NativeExecutionBackend engine(w.reg);
         engine.bind_execution_context(1, 1, proc->address_space());
         res_holder = ctx.invoke(req.value(), engine, stop);
         used_backend = "native-run";

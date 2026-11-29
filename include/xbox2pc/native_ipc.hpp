@@ -12,6 +12,13 @@
 // Wire format (fixed offsets in each 256B slot):
 //   request: [u32 call_class][u32 api_index][u64 args[4]][u64 aux0..3]
 //   reply:   [u32 status][u32 exit_code][u64 rax][u64 aux0..3]
+// M12 P1 item 3 (ADR-0010): the page header carries the WORKER HEARTBEAT
+// counter `hb_seq`. The child's dedicated runtime thread (never a guest
+// thread) release-increments it every 200 ms; the parent's serve loop
+// acquire-loads it on every poll and declares the worker hung after four
+// missed beats (> 800 ms with no increase). A compute-busy guest keeps the
+// beats coming and is never killed; the beats are the runtime's liveness,
+// not the guest's progress.
 // call_class selects the operation:
 //   0 = API_CALL (api_index indexes the request's api_bindings vector,
 //                 args are the four Microsoft-x64 register slots)
@@ -74,9 +81,12 @@ static_assert(sizeof(ReplySlot) <= kSlotBytes, "reply slot fits its wire slot");
 
 // Shared page. Volatile sequence counters; all publishes use release
 // stores, all observes use acquire loads (see the ADR protocol sketch).
+// hb_seq is the worker heartbeat (ADR-0010): beats are monotonic, so any
+// increase is a beat — the parent never interprets the absolute value.
 struct alignas(4096) RingPage {
     volatile std::uint64_t req_seq;   // child publishes
     volatile std::uint64_t rpl_seq;   // parent publishes
+    volatile std::uint64_t hb_seq;    // child's runtime thread publishes
     std::uint8_t req[kRingSlots][kSlotBytes];
     std::uint8_t rpl[kRingSlots][kSlotBytes];
 };
@@ -109,6 +119,11 @@ public:
     void parent_reply(std::uint64_t seq, const ReplySlot& reply);
     // Drain any unread doorbell tokens (call after reaping the child).
     void parent_drain();
+    // The worker's current heartbeat counter (acquire load; ADR-0010).
+    std::uint64_t heartbeat_seq() const {
+        return __atomic_load_n(const_cast<const std::uint64_t*>(&page_->hb_seq),
+                               __ATOMIC_ACQUIRE);
+    }
 
     // Raw page pointer (the child uses it across fork).
     RingPage* page() { return page_; }
